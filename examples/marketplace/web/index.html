@@ -1,0 +1,300 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TGDB Market — Powered by Telegram</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand" onclick="switchView('store')">
+        <span class="brand-dot"></span>
+        <span>TGDB<strong>Market</strong></span>
+        <span class="tg-pill">Powered by Telegram DB</span>
+      </div>
+
+      <nav class="nav-tabs" id="nav-tabs">
+        <button class="nav-btn active" data-view="store">Store</button>
+        <button class="nav-btn auth-only hidden" data-view="wallet">Wallet &amp; Orders</button>
+        <button class="nav-btn auth-only hidden" data-view="profile">Profile</button>
+        <button class="nav-btn admin-only hidden" data-view="admin">Admin Seller</button>
+      </nav>
+
+      <div class="nav-right" id="nav-right">
+        <button class="btn btn-ghost" id="btn-open-login">Sign In</button>
+        <button class="btn btn-primary" id="btn-open-register">Register</button>
+      </div>
+    </div>
+  </header>
+
+  <main class="container">
+    <!-- STORE VIEW -->
+    <section id="view-store" class="view">
+      <div class="hero">
+        <div>
+          <h1>Shop straight from a <span class="accent">Telegram Supergroup</span></h1>
+          <p class="muted">Every product, user profile, deposit, order, and photo lives inside TGDB Forum Topics &amp; Telegram Storage.</p>
+        </div>
+        <div class="search-wrap">
+          <input type="search" id="search-input" placeholder="Search products..." />
+          <select id="category-filter">
+            <option value="All">All Categories</option>
+            <option value="Hardware">Hardware</option>
+            <option value="Apparel">Apparel</option>
+            <option value="Merch">Merch</option>
+            <option value="Digital">Digital</option>
+            <option value="General">General</option>
+          </select>
+        </div>
+      </div>
+
+      <div id="products-grid" class="products-grid"></div>
+    </section>
+
+    <!-- WALLET & ORDERS VIEW -->
+    <section id="view-wallet" class="view hidden">
+      <div class="two-col">
+        <div class="card balance-card">
+          <div class="label">Available Balance</div>
+          <div class="balance-big" id="wallet-balance">$0.00</div>
+          <p class="muted small">Deposit funds before purchasing items. Every deposit &amp; purchase is persisted to the <code>#transactions</code> Telegram topic.</p>
+
+          <div class="preset-row">
+            <button class="chip" data-deposit="2500">+$25</button>
+            <button class="chip" data-deposit="5000">+$50</button>
+            <button class="chip" data-deposit="10000">+$100</button>
+            <button class="chip" data-deposit="25000">+$250</button>
+          </div>
+
+          <form id="deposit-form" class="inline-form">
+            <input type="number" id="deposit-dollars" min="1" max="100000" step="0.01" placeholder="Amount ($)" required />
+            <input type="text" id="deposit-note" placeholder="Note (e.g. Card top-up)" />
+            <button type="submit" class="btn btn-primary">Deposit</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3>My Orders</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>#</th>
+                  <th>Product</th>
+                  <th>Qty</th>
+                  <th>Total</th>
+                  <th>Status</th>
+                </tr>
+              </thead>
+              <tbody id="my-orders-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 20px;">
+        <h3>Wallet Ledger (<code>#transactions</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Type</th>
+                <th>Amount</th>
+                <th>Balance After</th>
+                <th>Note</th>
+                <th>Time</th>
+              </tr>
+            </thead>
+            <tbody id="tx-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+
+    <!-- PROFILE VIEW -->
+    <section id="view-profile" class="view hidden">
+      <div class="two-col">
+        <div class="card profile-avatar-card">
+          <h3>Profile Picture</h3>
+          <p class="muted small">Uploaded directly to TGDB Storage (<code>#_storage</code> / <code>avatars</code> bucket).</p>
+          <div class="avatar-preview-wrap">
+            <img id="profile-avatar-img" class="avatar-xl" src="" alt="Avatar" />
+            <div id="profile-avatar-fallback" class="avatar-xl avatar-fallback">?</div>
+          </div>
+          <form id="avatar-form" class="stack">
+            <input type="file" id="avatar-file" accept="image/*" required />
+            <button type="submit" class="btn btn-primary">Upload Avatar to Telegram</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3>Account Details</h3>
+          <form id="profile-form" class="stack">
+            <label>
+              <span>Email</span>
+              <input type="email" id="profile-email" disabled />
+            </label>
+            <label>
+              <span>Role</span>
+              <input type="text" id="profile-role" disabled />
+            </label>
+            <label>
+              <span>Display Name</span>
+              <input type="text" id="profile-name" required />
+            </label>
+            <label>
+              <span>Bio</span>
+              <textarea id="profile-bio" rows="3" placeholder="Tell buyers or sellers about yourself..."></textarea>
+            </label>
+            <button type="submit" class="btn btn-primary">Save Profile</button>
+          </form>
+        </div>
+      </div>
+    </section>
+
+    <!-- ADMIN SELLER VIEW -->
+    <section id="view-admin" class="view hidden">
+      <div class="kpi-grid" id="admin-kpis"></div>
+
+      <div class="card" style="margin-top: 18px;">
+        <div class="card-head">
+          <h3>Live TGDB Bot Pool Health</h3>
+          <span class="muted small" id="admin-tgdb-meta"></span>
+        </div>
+        <div class="bot-strip" id="admin-bots"></div>
+      </div>
+
+      <div class="two-col" style="margin-top: 18px;">
+        <div class="card">
+          <h3>List New Product</h3>
+          <form id="create-product-form" class="stack">
+            <label>
+              <span>Title</span>
+              <input type="text" name="title" placeholder="e.g. USB-C DAC Amplifier" required />
+            </label>
+            <div class="row-2">
+              <label>
+                <span>Price (USD)</span>
+                <input type="number" name="price_dollars" min="0.01" step="0.01" placeholder="49.99" required />
+              </label>
+              <label>
+                <span>Stock</span>
+                <input type="number" name="stock" min="0" value="10" required />
+              </label>
+            </div>
+            <label>
+              <span>Category</span>
+              <select name="category">
+                <option value="Hardware">Hardware</option>
+                <option value="Apparel">Apparel</option>
+                <option value="Merch">Merch</option>
+                <option value="Digital">Digital</option>
+                <option value="General">General</option>
+              </select>
+            </label>
+            <label>
+              <span>Description</span>
+              <textarea name="description" rows="2" placeholder="Short product description..."></textarea>
+            </label>
+            <label>
+              <span>Product Image (optional — auto-generates SVG if blank)</span>
+              <input type="file" name="image" accept="image/*" />
+            </label>
+            <button type="submit" class="btn btn-primary">Publish to Marketplace</button>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3>Inventory (<code>#products</code>)</h3>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>ID</th>
+                  <th>Title</th>
+                  <th>Price</th>
+                  <th>Stock</th>
+                  <th>Status</th>
+                  <th>Actions</th>
+                </tr>
+              </thead>
+              <tbody id="admin-products-body"></tbody>
+            </table>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-top: 18px;">
+        <h3>All Marketplace Orders (<code>#orders</code>)</h3>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th>
+                <th>Buyer</th>
+                <th>Product</th>
+                <th>Qty</th>
+                <th>Total</th>
+                <th>Status</th>
+                <th>Time</th>
+              </tr>
+            </thead>
+            <tbody id="admin-orders-body"></tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <!-- AUTH MODAL -->
+  <div id="auth-modal" class="modal hidden">
+    <div class="modal-backdrop" onclick="closeAuthModal()"></div>
+    <div class="modal-box">
+      <div class="modal-tabs">
+        <button class="modal-tab active" id="tab-login" onclick="setAuthTab('login')">Sign In</button>
+        <button class="modal-tab" id="tab-register" onclick="setAuthTab('register')">Create Buyer Account</button>
+      </div>
+
+      <form id="login-form" class="stack">
+        <label>
+          <span>Email</span>
+          <input type="email" id="login-email" required placeholder="you@example.com" />
+        </label>
+        <label>
+          <span>Password</span>
+          <input type="password" id="login-password" required placeholder="••••••••" />
+        </label>
+        <button type="submit" class="btn btn-primary">Sign In</button>
+        <div class="demo-hint">
+          <span>Admin demo: <code>admin@tgdb.market</code> / <code>admin123</code></span>
+          <button type="button" class="link-btn" onclick="fillAdminDemo()">Auto-fill</button>
+        </div>
+      </form>
+
+      <form id="register-form" class="stack hidden">
+        <label>
+          <span>Display Name</span>
+          <input type="text" id="reg-name" required placeholder="Febrian" />
+        </label>
+        <label>
+          <span>Email (no verification needed)</span>
+          <input type="email" id="reg-email" required placeholder="buyer@example.com" />
+        </label>
+        <label>
+          <span>Password (min 6 chars)</span>
+          <input type="password" id="reg-password" minlength="6" required placeholder="••••••••" />
+        </label>
+        <button type="submit" class="btn btn-primary">Create Account &amp; Sign In</button>
+      </form>
+    </div>
+  </div>
+
+  <!-- TOAST -->
+  <div id="toast" class="toast hidden"></div>
+
+  <script src="/app.js"></script>
+</body>
+</html>

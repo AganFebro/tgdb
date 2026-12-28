@@ -1,0 +1,16 @@
+# Secrets & local environment
+.env
+.env.local
+putingitignore.txt
+
+# Compiled binaries
+/tgdb
+/marketplace
+*.exe
+*.out
+*.test
+
+# OS / editor noise
+.DS_Store
+.idea/
+.vscode/
