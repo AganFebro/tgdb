@@ -1,99 +1,93 @@
-# Telegram Supergroup & Multi-Bot Setup Guide
+# Telegram Supergroup & Multi-Bot Production Setup Guide
 
-This guide walks through configuring a real Telegram Supergroup with **1 to 5 bots** for TGDB.
+This guide walks through configuring a real Telegram Supergroup with **1 to 5 bots**, optional **zero-knowledge encryption at rest**, and production hardening for TGDB.
 
 ---
 
 ## 1. Create 1–5 Bots with `@BotFather`
 
-1. Open [@BotFather](https://t.me/BotFather) in Telegram and run `/newbot` for each worker bot you want in your pool (e.g. `my_tgdb_1_bot`, `my_tgdb_2_bot`, `my_tgdb_3_bot`, `my_tgdb_4_bot`).
+1. Open [@BotFather](https://t.me/BotFather) in Telegram and run `/newbot` for each worker bot (e.g. 2–5 bots).
 2. Save each bot's HTTP API token (`123456789:AA...`).
-3. Having **2–5 bots** spreads parallel writes & uploads across multiple per-bot rate limiters and gives immediate `429 Retry-After` failover.
+3. **2–5 bots** distribute parallel writes & uploads across per-bot rate limiters and provide automatic `429 Retry-After` failover.
 
-> **Do not commit bot tokens to git.** Keep them strictly in `.env` (git-ignored) or secret environment variables.
+> **Never commit bot tokens or encryption keys to git.** Keep them in `.env` (git-ignored) or a secret manager.
 
 ---
 
 ## 2. Create a Private Supergroup with Topics Enabled
 
-1. In Telegram, create a new private **Group** (e.g., `tgdb`).
-2. Open **Group Settings → Edit → Topics** and toggle **Topics ON**.
-   - Enabling Topics automatically upgrades the group into a **Forum Supergroup**.
-   - TGDB leaves the default **General** topic untouched and automatically creates `#_sys`, `#_schema`, `#_storage`, and one topic per table (`#users`, `#products`, etc.).
+1. Create a new private **Group** in Telegram.
+2. Open **Group Settings → Edit → Topics** and toggle **Topics ON** (converts it into a Forum Supergroup).
+3. TGDB leaves **General** untouched and automatically creates `#_sys`, `#_schema`, `#_storage`, and one topic per table.
 
 ---
 
-## 3. Add All Bots as Administrators
+## 3. Promote All Bots to Administrator
 
-Add every bot from Step 1 to the group, then promote **each** bot to **Administrator** with at least these 3 permissions enabled:
-
-- ✅ **Manage Topics** (`can_manage_topics`) — lets bots create and drop table topics
-- ✅ **Delete Messages** (`can_delete_messages`) — lets bots clean up stale rows, forwards, and old shards
-- ✅ **Pin Messages** (`can_pin_messages`) — lets the leader bot pin the `#_sys` checkpoint manifest
-
-*(Being an Admin also automatically bypasses Telegram's Bot Privacy Mode.)*
+Add every bot to the group and promote each to **Administrator** with these 3 permissions:
+- ✅ **Manage Topics** (`can_manage_topics`)
+- ✅ **Delete Messages** (`can_delete_messages`)
+- ✅ **Pin Messages** (`can_pin_messages`)
 
 ---
 
-## 4. Find Your Supergroup `TGDB_CHAT_ID`
+## 4. Find `TGDB_CHAT_ID` & Configure `.env`
 
-Supergroup chat IDs are negative 13-digit numbers starting with `-100` (for example `-1001234567890`).
-
-Quick ways to get it:
-- **Telegram Web:** Open the group in Telegram Web (`web.telegram.org/a/#-1001234567890`) — the number after `#` is your `chat_id` (prepend `-100` if only the positive channel digits appear).
-- **Bot `getUpdates`:** Send a test message in the group, then visit `https://api.telegram.org/bot<BOT1_TOKEN>/getUpdates` and read `message.chat.id`.
-
----
-
-## 5. Configure `.env` & Launch
+Supergroup IDs start with `-100...` (find it via Telegram Web URL or `https://api.telegram.org/bot<TOKEN>/getUpdates`).
 
 ```bash
 cp .env.example .env
 ```
 
-Edit `.env`:
+Recommended production `.env`:
 ```env
 TGDB_ADDR=:8080
 TGDB_MOCK=false
 TGDB_SEED=false
 TGDB_BOT_TOKENS=BOT1_TOKEN,BOT2_TOKEN,BOT3_TOKEN,BOT4_TOKEN
 TGDB_CHAT_ID=-1001234567890
-TGDB_SERVICE_KEY=tgdb_service_your_random_secret
-TGDB_ANON_KEY=tgdb_anon_your_random_public_key
+
+TGDB_SERVICE_KEY=tgdb_service_<random-48-hex>
+TGDB_ANON_KEY=tgdb_anon_<random-48-hex>
+
+# Zero-knowledge HKDF + AES-256-GCM encryption at rest (generate with: openssl rand -hex 32)
+TGDB_ENCRYPTION_KEYS=k1:<64-hex-chars>
+
+# Zero-disk-wear RAM LRU blob cache
+TGDB_BLOB_CACHE_MB=64
+
+# Hardening & observability
+TGDB_CORS_ORIGINS=https://your-app.example.com
+TGDB_RATE_LIMIT_RPS=60
+TGDB_RATE_LIMIT_BURST=120
+TGDB_DISABLE_STUDIO=true
+TGDB_ALLOW_QUERY_APIKEY=false
+TGDB_METRICS_ADDR=127.0.0.1:9090
 TGDB_CHECKPOINT_INTERVAL=30s
 ```
 
-Run TGDB:
+Build and run:
 ```bash
 go build -o tgdb ./cmd/tgdb
 ./tgdb
 ```
 
-On first boot, TGDB automatically creates `#_sys`, `#_schema`, and `#_storage` and pins the initial `tgdb_ckpt_v1` manifest.
+---
+
+## 5. Key Rotation (Zero Downtime)
+
+1. Generate a new 32-byte key: `openssl rand -hex 32`
+2. Prepend it to `TGDB_ENCRYPTION_KEYS` while keeping the old key for decryption:
+   ```env
+   TGDB_ENCRYPTION_KEYS=k2:<new-64-hex>,k1:<old-64-hex>
+   ```
+3. Restart TGDB and call `POST /admin/v1/rekey` with `service_role` to re-encrypt all table shards under `k2`.
 
 ---
 
-## 6. Operational Notes & Troubleshooting
+## 6. Operational Notes & Recovery
 
-### Rate Limits & Throughput
-- Standard Bot API allows roughly `~20 msgs/min` per bot per group (`~30 msgs/sec` globally).
-- TGDB paces group writes at `18 msgs/min` per bot (burst 5) with an AIMD supergroup governor and automatic `429` circuit breaking, while serving all `SELECT` reads lock-free from RAM in microseconds.
-- For bulk inserts, pass header `X-TGDB-Durability: async` to acknowledge immediately and flush in the background.
-
-### Unlocking 2 GB Blobs (Self-Hosted Local Bot API Server)
-Standard `api.telegram.org` caps `getFile` downloads at **20 MB** (TGDB caps uploads at **15 MB** safely underneath).  
-If you want up to **2 GB** files, run Telegram's official open-source [`telegram-bot-api`](https://github.com/tdlib/telegram-bot-api) server locally and point TGDB to it:
-```env
-TGDB_BOT_API_URL=http://localhost:8081
-```
-
-### Recovering from an Accidental Pin Clobber
-`getChat().pinned_message` returns only the single newest pinned message across the entire supergroup. If a human pins a random message while TGDB is offline, TGDB **refuses to boot** (`ErrCheckpointPinClobbered`) rather than initializing empty.
-
-To recover:
-1. Find the latest `tgdb_ckpt_v1` message ID in `#_sys` (or re-pin it in Telegram), OR
-2. Boot once with the explicit manifest message ID:
-   ```bash
-   ./tgdb --checkpoint-msg-id <MANIFEST_MSG_ID>
-   ```
-TGDB will hydrate from that manifest, replay `ScanGap`, and re-pin a fresh manifest automatically.
+- **Zero SSD/HDD Wear:** TGDB performs **0 local disk writes** — reads hit RAM CoW B-Trees, images hit the RAM LRU cache (`ETag`/`304`), normal writes can use `X-TGDB-Durability: async` (batched into `#_sys` `wal_v1`), and money-critical writes use `sync` or atomic `POST /rest/v1/tx`.
+- **Single-Writer Split-Brain Fencing:** Only run **one** TGDB instance per Supergroup. If a second instance starts and bumps `Epoch`, the stale instance automatically self-fences (`503` on writes & `/health/ready`) to protect data integrity.
+- **2 GB Blobs:** Standard `api.telegram.org` caps `getFile` at 20 MB (TGDB defaults to 15 MB). Point `TGDB_BOT_API_URL` at a self-hosted [`telegram-bot-api`](https://github.com/tdlib/telegram-bot-api) server to unlock 2 GB files.
+- **Pin-Clobber Recovery:** If a human pins an unrelated message while TGDB is offline, TGDB fails closed (`ErrCheckpointPinClobbered`). Recover by passing `--checkpoint-msg-id <MANIFEST_MSG_ID>`.

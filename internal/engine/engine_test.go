@@ -7,6 +7,7 @@ import (
 	"testing"
 	"time"
 
+	"tgdb/internal/crypto"
 	"tgdb/internal/transport"
 	"tgdb/internal/types"
 )
@@ -95,6 +96,7 @@ func TestEngineCRUDIndexesFKAndAlter(t *testing.T) {
 		Filters: []types.FilterCondition{{Column: "age", Op: types.OpGte, Value: types.IntValue(25)}},
 		OrderBy: []types.OrderSpec{{Column: "age", Desc: true}},
 		Limit:   2,
+		Count:   true,
 	})
 	if err != nil {
 		t.Fatalf("query failed: %v", err)
@@ -307,5 +309,224 @@ func TestSyncInsertRollbackAndPinClobberGuard(t *testing.T) {
 	dbClobbered := New(tr, Config{})
 	if err := dbClobbered.Open(ctx); !errors.Is(err, types.ErrCheckpointPinClobbered) {
 		t.Fatalf("expected ErrCheckpointPinClobbered, got %v", err)
+	}
+}
+
+func TestAtomicTxNumericPKOrderingAndCrashRecovery(t *testing.T) {
+	ctx := context.Background()
+	tr := transport.NewMockTransport(3)
+	db := newTestDB(t, tr)
+
+	_, err := db.CreateTable(ctx, types.TableSchema{
+		Name:   "accounts",
+		Strict: true,
+		Columns: []types.ColumnDef{
+			{Name: "id", Type: types.ColSerial, PrimaryKey: true},
+			{Name: "name", Type: types.ColString, NotNull: true},
+			{Name: "balance", Type: types.ColInt, NotNull: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.CreateTable(ctx, types.TableSchema{
+		Name:   "ledger",
+		Strict: true,
+		Columns: []types.ColumnDef{
+			{Name: "id", Type: types.ColSerial, PrimaryKey: true},
+			{Name: "account_id", Type: types.ColInt, NotNull: true, References: "accounts.id"},
+			{Name: "delta", Type: types.ColInt, NotNull: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert 12 accounts to verify numeric PK ordering (1..12, NOT "1","10","11","12","2").
+	var batch []map[string]any
+	for i := 1; i <= 12; i++ {
+		batch = append(batch, map[string]any{"name": "u", "balance": 100})
+	}
+	if _, err := db.Insert(ctx, "accounts", batch, types.WriteOpts{Durability: types.DurabilitySync}); err != nil {
+		t.Fatal(err)
+	}
+
+	res, err := db.Query(ctx, types.QueryPlan{
+		Table:   "accounts",
+		OrderBy: []types.OrderSpec{{Column: "id", Desc: true}},
+		Limit:   3,
+	})
+	if err != nil || len(res.Rows) != 3 {
+		t.Fatalf("pk desc limit failed: err=%v len=%d", err, len(res.Rows))
+	}
+	if res.IndexUsed != "pk_order:id" {
+		t.Fatalf("expected pk_order:id fast path, got %s", res.IndexUsed)
+	}
+	if res.Rows[0].ID != "12" || res.Rows[1].ID != "11" || res.Rows[2].ID != "10" {
+		t.Fatalf("numeric PK order broken: got %s, %s, %s", res.Rows[0].ID, res.Rows[1].ID, res.Rows[2].ID)
+	}
+
+	// Atomic Tx: debit account 1 by -40, credit account 2 by +40, insert ledger entry!
+	txRes, err := db.Tx(ctx, types.TxRequest{
+		Ops: []types.TxOp{
+			{
+				Op:          types.TxOpUpdate,
+				Table:       "accounts",
+				Filters:     []types.FilterCondition{{Column: "id", Op: types.OpEq, Value: types.IntValue(1)}, {Column: "balance", Op: types.OpGte, Value: types.IntValue(40)}},
+				Inc:         map[string]int64{"balance": -40},
+				MinAffected: 1,
+			},
+			{
+				Op:          types.TxOpUpdate,
+				Table:       "accounts",
+				Filters:     []types.FilterCondition{{Column: "id", Op: types.OpEq, Value: types.IntValue(2)}},
+				Inc:         map[string]int64{"balance": 40},
+				MinAffected: 1,
+			},
+			{
+				Op:    types.TxOpInsert,
+				Table: "ledger",
+				Rows:  []map[string]any{{"account_id": 1, "delta": -40}},
+			},
+		},
+	})
+	if err != nil || txRes.TxID == "" || len(txRes.Results) != 3 {
+		t.Fatalf("Tx failed: err=%v res=%+v", err, txRes)
+	}
+
+	// Failed Tx (balance < 999 fails MinAffected=1) MUST roll back everything atomically!
+	_, err = db.Tx(ctx, types.TxRequest{
+		Ops: []types.TxOp{
+			{Op: types.TxOpUpdate, Table: "accounts", Filters: []types.FilterCondition{{Column: "id", Op: types.OpEq, Value: types.IntValue(2)}}, Inc: map[string]int64{"balance": 10}, MinAffected: 1},
+			{Op: types.TxOpUpdate, Table: "accounts", Filters: []types.FilterCondition{{Column: "id", Op: types.OpEq, Value: types.IntValue(1)}, {Column: "balance", Op: types.OpGte, Value: types.IntValue(999)}}, Inc: map[string]int64{"balance": -999}, MinAffected: 1},
+		},
+	})
+	if !errors.Is(err, types.ErrConflict) {
+		t.Fatalf("expected ErrConflict on failed tx guard, got %v", err)
+	}
+
+	// Hard crash without Close() -> verify tx_v1 replays atomically on cold boot!
+	db.cancel()
+	db.wg.Wait()
+
+	db2 := newTestDB(t, tr)
+	defer db2.Close(ctx)
+
+	a1, _ := db2.Query(ctx, types.QueryPlan{Table: "accounts", Filters: []types.FilterCondition{{Column: "id", Op: types.OpEq, Value: types.IntValue(1)}}})
+	a2, _ := db2.Query(ctx, types.QueryPlan{Table: "accounts", Filters: []types.FilterCondition{{Column: "id", Op: types.OpEq, Value: types.IntValue(2)}}})
+	led, _ := db2.Query(ctx, types.QueryPlan{Table: "ledger"})
+	if a1.Rows[0].Cols["balance"].Int != 60 || a2.Rows[0].Cols["balance"].Int != 140 || len(led.Rows) != 1 {
+		t.Fatalf("tx recovery mismatch: a1=%d a2=%d ledger=%d", a1.Rows[0].Cols["balance"].Int, a2.Rows[0].Cols["balance"].Int, len(led.Rows))
+	}
+}
+
+func TestEncryptionAtRestKeyRotationAndDeleteReinsertReplay(t *testing.T) {
+	ctx := context.Background()
+	tr := transport.NewMockTransport(3)
+	k1 := strings.Repeat("aa", 32)
+	k2 := strings.Repeat("bb", 32)
+
+	kr1, err := crypto.ParseKeyRing("k1:" + k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	db1 := New(tr, Config{KeyRing: kr1, CheckpointInterval: 10 * time.Second})
+	if err := db1.Open(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = db1.CreateTable(ctx, types.TableSchema{
+		Name:   "secrets",
+		Strict: true,
+		Columns: []types.ColumnDef{
+			{Name: "id", Type: types.ColString, PrimaryKey: true},
+			{Name: "secret", Type: types.ColString, NotNull: true},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Insert -> Update (v2) -> Delete -> Re-insert same PK (v1!) all AFTER checkpoint to test MsgID-ordered replay!
+	if _, err := db1.Insert(ctx, "secrets", []map[string]any{{"id": "s1", "secret": "top-secret-1"}}, types.WriteOpts{Durability: types.DurabilitySync}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1.Update(ctx, "secrets", []types.FilterCondition{{Column: "id", Op: types.OpEq, Value: types.StringValue("s1")}}, map[string]any{"secret": "top-secret-2"}, types.WriteOpts{Durability: types.DurabilitySync}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1.Delete(ctx, "secrets", []types.FilterCondition{{Column: "id", Op: types.OpEq, Value: types.StringValue("s1")}}, types.WriteOpts{Durability: types.DurabilitySync}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db1.Insert(ctx, "secrets", []map[string]any{{"id": "s1", "secret": "reborn-secret"}}, types.WriteOpts{Durability: types.DurabilitySync}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hard crash before final checkpoint, then boot with rotated KeyRing (k2 primary, k1 fallback)!
+	db1.cancel()
+	db1.wg.Wait()
+
+	kr2, _ := crypto.ParseKeyRing("k2:" + k2 + ",k1:" + k1)
+	db2 := New(tr, Config{KeyRing: kr2, CheckpointInterval: 10 * time.Second})
+	if err := db2.Open(ctx); err != nil {
+		t.Fatalf("db2.Open with rotated key ring failed: %v", err)
+	}
+	defer db2.Close(ctx)
+
+	res, err := db2.Query(ctx, types.QueryPlan{Table: "secrets"})
+	if err != nil || len(res.Rows) != 1 || res.Rows[0].Cols["secret"].Str != "reborn-secret" {
+		t.Fatalf("delete+reinsert encrypted recovery failed: err=%v rows=%+v", err, res.Rows)
+	}
+
+	// Rekey all shards to k2!
+	if err := db2.Rekey(ctx); err != nil {
+		t.Fatalf("Rekey failed: %v", err)
+	}
+	if !db2.Stats().EncryptionEnabled || db2.Stats().PrimaryKeyID != "k2" {
+		t.Fatalf("unexpected encryption stats: %+v", db2.Stats())
+	}
+}
+
+func TestBoundedOutboxBackpressureAndSplitBrainFence(t *testing.T) {
+	ctx := context.Background()
+	tr := transport.NewMockTransport(2)
+	db := New(tr, Config{
+		CheckpointInterval: 10 * time.Second,
+		AsyncFlushInterval: 10 * time.Second, // hold flush so we fill outbox deterministically
+		MaxOutboxItems:     2,
+	})
+	if err := db.Open(ctx); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close(ctx)
+
+	_, _ = db.CreateTable(ctx, types.TableSchema{
+		Name:   "events",
+		Strict: true,
+		Columns: []types.ColumnDef{
+			{Name: "id", Type: types.ColSerial, PrimaryKey: true},
+			{Name: "msg", Type: types.ColString, NotNull: true},
+		},
+	})
+
+	if _, err := db.Insert(ctx, "events", []map[string]any{{"msg": "a"}, {"msg": "b"}}, types.WriteOpts{Durability: types.DurabilityAsync}); err != nil {
+		t.Fatalf("expected first 2 async inserts to fit, got %v", err)
+	}
+	if _, err := db.Insert(ctx, "events", []map[string]any{{"msg": "c"}}, types.WriteOpts{Durability: types.DurabilityAsync}); !errors.Is(err, types.ErrRateLimited) {
+		t.Fatalf("expected ErrRateLimited backpressure on 3rd async insert, got %v", err)
+	}
+
+	// Simulate another instance pinning a higher Epoch -> CheckpointNow MUST self-fence with ErrFenced!
+	higherManifest := []byte(`{"_tgdb":"tgdb_ckpt_v1","epoch":99,"seq":1,"safe_scan_from":1}`)
+	if _, err := tr.PinManifest(ctx, db.snapshot.Load().SysTopicID, higherManifest); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.CheckpointNow(ctx); !errors.Is(err, types.ErrFenced) {
+		t.Fatalf("expected ErrFenced on split-brain epoch, got %v", err)
+	}
+	if !db.Stats().Fenced {
+		t.Fatal("expected Stats().Fenced == true")
+	}
+	if _, err := db.Insert(ctx, "events", []map[string]any{{"msg": "blocked"}}, types.WriteOpts{Durability: types.DurabilitySync}); !errors.Is(err, types.ErrFenced) {
+		t.Fatalf("expected writes blocked after fence, got %v", err)
 	}
 }

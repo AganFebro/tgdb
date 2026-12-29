@@ -19,7 +19,9 @@ import (
 
 	"tgdb/internal/api"
 	"tgdb/internal/auth"
+	"tgdb/internal/crypto"
 	"tgdb/internal/engine"
+	"tgdb/internal/metrics"
 	"tgdb/internal/realtime"
 	"tgdb/internal/storage"
 	"tgdb/internal/studio"
@@ -42,6 +44,17 @@ func main() {
 		botAPIURL          = flag.String("bot-api-url", os.Getenv("TGDB_BOT_API_URL"), "Optional custom Telegram Bot API base URL (e.g. local server for 2GB blobs)")
 		serviceKey         = flag.String("service-key", os.Getenv("TGDB_SERVICE_KEY"), "Admin service_role API key")
 		anonKey            = flag.String("anon-key", os.Getenv("TGDB_ANON_KEY"), "Public anon API key")
+		encryptionKeys     = flag.String("encryption-keys", os.Getenv("TGDB_ENCRYPTION_KEYS"), "Optional HKDF+AES-256-GCM key ring: kid2:<64-hex>,kid1:<64-hex>")
+		blobCacheMB        = flag.Int("blob-cache-mb", envInt("TGDB_BLOB_CACHE_MB", 64), "RAM-only LRU blob cache size in MB (0 disables)")
+		corsOrigins        = flag.String("cors-origins", os.Getenv("TGDB_CORS_ORIGINS"), "Comma-separated allowed CORS origins (empty = strict same-origin)")
+		trustedProxies     = flag.String("trusted-proxies", os.Getenv("TGDB_TRUSTED_PROXIES"), "Comma-separated proxy IPs/CIDRs trusted for X-Forwarded-For")
+		rateLimitRPS       = flag.Float64("rate-limit-rps", envFloat("TGDB_RATE_LIMIT_RPS", 0), "Per-IP HTTP rate limit in req/sec (0 = disabled)")
+		rateLimitBurst     = flag.Int("rate-limit-burst", envInt("TGDB_RATE_LIMIT_BURST", 120), "Per-IP HTTP rate limit burst")
+		disableStudio      = flag.Bool("disable-studio", envBool("TGDB_DISABLE_STUDIO", false), "Disable embedded /studio/ UI")
+		allowQueryAPIKey   = flag.Bool("allow-query-apikey", envBool("TGDB_ALLOW_QUERY_APIKEY", false), "Allow ?apikey= query param auth (needed for browser EventSource SSE)")
+		metricsAddr        = flag.String("metrics-addr", os.Getenv("TGDB_METRICS_ADDR"), "Optional dedicated Prometheus metrics listen addr (e.g. 127.0.0.1:9090)")
+		exposeMetrics      = flag.Bool("expose-metrics", envBool("TGDB_EXPOSE_METRICS", true), "Expose service_role-authenticated GET /metrics on main HTTP server")
+		showKeys           = flag.Bool("show-keys", envBool("TGDB_SHOW_KEYS", false), "Print raw API keys in startup banner (auto-enabled in --mock mode)")
 		checkpointInterval = flag.Duration("checkpoint-interval", envDuration("TGDB_CHECKPOINT_INTERVAL", 30*time.Second), "Periodic checkpoint interval")
 		checkpointMsgID    = flag.Int64("checkpoint-msg-id", envInt64("TGDB_CHECKPOINT_MSG_ID", 0), "Optional explicit pinned manifest msg_id override for pin-clobber recovery")
 	)
@@ -49,19 +62,26 @@ func main() {
 
 	logger := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 
+	generatedKeys := false
 	if *serviceKey == "" {
 		*serviceKey = "tgdb_service_" + randomHex(16)
+		generatedKeys = true
 		logger.Warn("generated ephemeral TGDB_SERVICE_KEY (set TGDB_SERVICE_KEY in production)")
 	}
 	if *anonKey == "" {
 		*anonKey = "tgdb_anon_" + randomHex(16)
 	}
 
+	keyRing, err := crypto.ParseKeyRing(*encryptionKeys)
+	if err != nil {
+		logger.Error("invalid TGDB_ENCRYPTION_KEYS", "err", err)
+		os.Exit(1)
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 
 	var tr transport.Transport
-	var err error
 	if *mockMode {
 		tr = transport.NewMockTransport(*mockBots)
 	} else {
@@ -85,6 +105,7 @@ func main() {
 	db := engine.New(tr, engine.Config{
 		CheckpointInterval: *checkpointInterval,
 		CheckpointMsgID:    *checkpointMsgID,
+		KeyRing:            keyRing,
 		Logger:             logger,
 	})
 	if err := db.Open(ctx); err != nil {
@@ -92,13 +113,25 @@ func main() {
 		os.Exit(1)
 	}
 
-	storeSvc := storage.NewService(db, tr)
-	rtHub := realtime.NewHub(db)
+	allowedOrigins := splitCSV(*corsOrigins)
+	storeSvc := storage.NewServiceWithConfig(db, tr, storage.ServiceConfig{
+		BlobCacheMB:          *blobCacheMB,
+		MaxCacheItemBytes:    2 * 1024 * 1024,
+		MaxUploadConcurrency: 8,
+		KeyRing:              keyRing,
+	})
+	rtHub := realtime.NewHubWithConfig(db, realtime.HubConfig{
+		AllowedOrigins: allowedOrigins,
+		MaxConnections: 500,
+		MaxConnsPerIP:  32,
+	})
 	authn := auth.New(auth.Config{
 		ServiceKey:           *serviceKey,
 		AnonKey:              *anonKey,
 		AllowAnonymousStudio: true,
+		AllowQueryAPIKey:     *allowQueryAPIKey || *mockMode,
 	})
+	metricsCol := metrics.New(db, storeSvc)
 
 	if *seedDemo && len(db.ListTables()) == 0 {
 		if err := seedDemoData(ctx, db); err != nil {
@@ -106,36 +139,89 @@ func main() {
 		}
 	}
 
-	srv := api.NewServer(db, tr, storeSvc, rtHub, authn, studio.Handler())
+	var studioHandler http.Handler
+	if !*disableStudio {
+		studioHandler = studio.Handler()
+	}
+
+	srv := api.NewServerWithConfig(db, tr, storeSvc, rtHub, authn, studioHandler, api.ServerConfig{
+		AllowedOrigins: allowedOrigins,
+		TrustedProxies: splitCSV(*trustedProxies),
+		RateLimitRPS:   *rateLimitRPS,
+		RateLimitBurst: *rateLimitBurst,
+		DisableStudio:  *disableStudio,
+		Metrics:        metricsCol,
+		ExposeMetrics:  *exposeMetrics,
+	})
+
+	// Do NOT set global http.Server.WriteTimeout as it would terminate long-lived SSE streams.
 	httpServer := &http.Server{
 		Addr:              *addr,
 		Handler:           srv.Handler(),
 		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       60 * time.Second,
+		MaxHeaderBytes:    1 << 20,
+	}
+
+	var metricsServer *http.Server
+	if *metricsAddr != "" {
+		mux := http.NewServeMux()
+		mux.Handle("/metrics", metricsCol.Handler())
+		metricsServer = &http.Server{
+			Addr:              *metricsAddr,
+			Handler:           mux,
+			ReadHeaderTimeout: 10 * time.Second,
+			IdleTimeout:       30 * time.Second,
+		}
+		go func() {
+			logger.Info("metrics listener started", "addr", *metricsAddr)
+			if err := metricsServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				logger.Error("metrics server error", "err", err)
+			}
+		}()
 	}
 
 	go func() {
 		<-ctx.Done()
 		logger.Info("shutting down TGDB gracefully...")
-		shutCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+		shutCtx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
 		_ = httpServer.Shutdown(shutCtx)
+		if metricsServer != nil {
+			_ = metricsServer.Shutdown(shutCtx)
+		}
 		if err := db.Close(shutCtx); err != nil {
 			logger.Error("engine close/checkpoint failed", "err", err)
 		}
 	}()
 
 	stats := db.Stats()
+	encStatus := "off"
+	if stats.EncryptionEnabled {
+		encStatus = "AES-256-GCM (kid=" + stats.PrimaryKeyID + ")"
+	}
+	svcDisplay := "[redacted — pass --show-keys to display]"
+	anonDisplay := "[redacted]"
+	if *mockMode || *showKeys || generatedKeys {
+		svcDisplay = *serviceKey
+		anonDisplay = *anonKey
+	}
+
 	fmt.Printf("\n")
 	fmt.Printf("  ╔══════════════════════════════════════════════════════════╗\n")
 	fmt.Printf("  ║              TGDB — Telegram as a Database              ║\n")
 	fmt.Printf("  ╠══════════════════════════════════════════════════════════╣\n")
-	fmt.Printf("  ║  API & Studio : http://localhost%-24s ║\n", *addr)
-	fmt.Printf("  ║  Studio UI    : http://localhost%-24s ║\n", *addr+"/studio/")
+	fmt.Printf("  ║  API Server   : http://localhost%-24s ║\n", *addr)
+	if !*disableStudio {
+		fmt.Printf("  ║  Studio UI    : http://localhost%-24s ║\n", *addr+"/studio/")
+	}
 	fmt.Printf("  ║  Transport    : %-40s ║\n", fmt.Sprintf("%s (%d bots)", stats.TransportName, len(stats.Bots)))
 	fmt.Printf("  ║  Epoch / Ckpt : epoch=%d seq=%d tables=%-18d ║\n", stats.Epoch, stats.CheckpointSeq, len(stats.Tables))
+	fmt.Printf("  ║  Encryption   : %-40s ║\n", encStatus)
+	fmt.Printf("  ║  Blob Cache   : %-40s ║\n", fmt.Sprintf("%d MB RAM LRU (0 SSD wear)", *blobCacheMB))
 	fmt.Printf("  ╠══════════════════════════════════════════════════════════╣\n")
-	fmt.Printf("  ║  service_role : %-40s ║\n", *serviceKey)
-	fmt.Printf("  ║  anon key     : %-40s ║\n", *anonKey)
+	fmt.Printf("  ║  service_role : %-40s ║\n", svcDisplay)
+	fmt.Printf("  ║  anon key     : %-40s ║\n", anonDisplay)
 	fmt.Printf("  ╚══════════════════════════════════════════════════════════╝\n\n")
 
 	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
@@ -247,6 +333,15 @@ func envInt64(key string, def int64) int64 {
 	if v := os.Getenv(key); v != "" {
 		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
 			return n
+		}
+	}
+	return def
+}
+
+func envFloat(key string, def float64) float64 {
+	if v := os.Getenv(key); v != "" {
+		if f, err := strconv.ParseFloat(v, 64); err == nil {
+			return f
 		}
 	}
 	return def

@@ -62,11 +62,16 @@ func verifyPassword(password, encoded string) bool {
 
 type SessionManager struct {
 	secret []byte
+	secure bool
 }
 
 func NewSessionManager(secret string) *SessionManager {
+	return NewSessionManagerWithOptions(secret, false)
+}
+
+func NewSessionManagerWithOptions(secret string, secure bool) *SessionManager {
 	sum := sha256.Sum256([]byte("tgdb-marketplace-session:" + secret))
-	return &SessionManager{secret: sum[:]}
+	return &SessionManager{secret: sum[:], secure: secure}
 }
 
 func (m *SessionManager) Sign(claims SessionClaims) (string, error) {
@@ -119,6 +124,7 @@ func (m *SessionManager) SetCookie(w http.ResponseWriter, claims SessionClaims) 
 		Value:    tok,
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   m.secure,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   7 * 24 * 3600,
 	})
@@ -131,6 +137,7 @@ func (m *SessionManager) ClearCookie(w http.ResponseWriter) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   m.secure,
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   -1,
 	})

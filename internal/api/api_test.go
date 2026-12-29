@@ -5,11 +5,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -18,6 +21,7 @@ import (
 	"github.com/gorilla/websocket"
 
 	"tgdb/internal/auth"
+	"tgdb/internal/metrics"
 	"tgdb/internal/realtime"
 	"tgdb/internal/schema"
 	"tgdb/internal/storage"
@@ -34,6 +38,9 @@ type mockEngine struct {
 	subs           map[string]map[chan types.ChangeEvent]struct{}
 	storageTopicID int64
 	checkpointSeq  uint64
+	rekeyCalls     int
+	fenced         bool
+	injectQueryErr error
 	lastWriteOpts  types.WriteOpts
 	tr             transport.Transport
 }
@@ -122,6 +129,9 @@ func (m *mockEngine) ListTables() []*types.TableSchema {
 func (m *mockEngine) Query(ctx context.Context, q types.QueryPlan) (types.QueryResult, error) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
+	if m.injectQueryErr != nil {
+		return types.QueryResult{}, m.injectQueryErr
+	}
 	tblRows, ok := m.rows[q.Table]
 	if !ok {
 		return types.QueryResult{}, types.ErrTableNotFound
@@ -144,7 +154,10 @@ func (m *mockEngine) Query(ctx context.Context, q types.QueryPlan) (types.QueryR
 		}
 		return matched[i].ID < matched[j].ID
 	})
-	total := len(matched)
+	total := -1
+	if q.Count {
+		total = len(matched)
+	}
 	if q.Offset > 0 {
 		if q.Offset >= len(matched) {
 			matched = nil
@@ -285,6 +298,148 @@ func (m *mockEngine) Delete(ctx context.Context, table string, filters []types.F
 	return deleted, nil
 }
 
+func (m *mockEngine) Tx(ctx context.Context, req types.TxRequest) (types.TxResult, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	if m.fenced {
+		return types.TxResult{}, types.ErrFenced
+	}
+	m.lastWriteOpts = types.WriteOpts{Durability: req.Durability}
+
+	// Snapshot rows & seqs for full atomic rollback on error.
+	snapRows := make(map[string]map[string]types.RowRecord, len(m.rows))
+	for tbl, tblMap := range m.rows {
+		cp := make(map[string]types.RowRecord, len(tblMap))
+		for k, v := range tblMap {
+			colsCp := make(map[string]types.Value, len(v.Cols))
+			for ck, cv := range v.Cols {
+				colsCp[ck] = cv
+			}
+			v.Cols = colsCp
+			cp[k] = v
+		}
+		snapRows[tbl] = cp
+	}
+	snapSeqs := make(map[string]int64, len(m.seqs))
+	for k, v := range m.seqs {
+		snapSeqs[k] = v
+	}
+
+	rollback := func() {
+		m.rows = snapRows
+		m.seqs = snapSeqs
+	}
+
+	now := time.Now()
+	res := types.TxResult{
+		TxID:    fmt.Sprintf("tx-%d", now.UnixNano()),
+		Results: make([]types.TxOpResult, 0, len(req.Ops)),
+	}
+
+	for _, op := range req.Ops {
+		sc, ok := m.schemas[op.Table]
+		if !ok {
+			rollback()
+			return types.TxResult{}, types.ErrTableNotFound
+		}
+
+		switch op.Op {
+		case types.TxOpInsert:
+			stepRows := make([]types.RowRecord, 0, len(op.Rows))
+			for _, input := range op.Rows {
+				pk, cols, err := schema.PrepareInsertRow(sc, input, now, func() int64 {
+					m.seqs[op.Table]++
+					return m.seqs[op.Table]
+				})
+				if err != nil {
+					rollback()
+					return types.TxResult{}, err
+				}
+				if _, exists := m.rows[op.Table][pk]; exists {
+					rollback()
+					return types.TxResult{}, types.ErrConflict
+				}
+				rec := types.RowRecord{
+					ID:        pk,
+					Ver:       1,
+					SchemaVer: sc.Version,
+					CreatedAt: now.UnixMilli(),
+					UpdatedAt: now.UnixMilli(),
+					Cols:      cols,
+				}
+				m.rows[op.Table][pk] = rec
+				stepRows = append(stepRows, rec)
+			}
+			res.Results = append(res.Results, types.TxOpResult{Op: op.Op, Table: op.Table, Rows: stepRows})
+
+		case types.TxOpUpdate:
+			stepRows := make([]types.RowRecord, 0)
+			for pk, rec := range m.rows[op.Table] {
+				if !matchesFilters(rec, op.Filters) {
+					continue
+				}
+				if op.ExpectedVersion != nil && rec.Ver != *op.ExpectedVersion {
+					rollback()
+					return types.TxResult{}, types.ErrConflict
+				}
+				mergedPatch := make(map[string]any, len(op.Patch)+len(op.Inc))
+				for k, v := range op.Patch {
+					mergedPatch[k] = v
+				}
+				for col, delta := range op.Inc {
+					curVal := rec.Cols[col]
+					mergedPatch[col] = curVal.Int + delta
+				}
+				nextCols, err := schema.PrepareUpdateRow(sc, rec.Cols, mergedPatch)
+				if err != nil {
+					rollback()
+					return types.TxResult{}, err
+				}
+				rec.Cols = nextCols
+				rec.Ver++
+				rec.UpdatedAt = now.UnixMilli()
+				m.rows[op.Table][pk] = rec
+				stepRows = append(stepRows, rec)
+			}
+			if op.MinAffected > 0 && len(stepRows) < op.MinAffected {
+				rollback()
+				return types.TxResult{}, fmt.Errorf("%w: matched %d rows, need >= %d", types.ErrConflict, len(stepRows), op.MinAffected)
+			}
+			if op.MaxAffected > 0 && len(stepRows) > op.MaxAffected {
+				rollback()
+				return types.TxResult{}, fmt.Errorf("%w: matched %d rows, need <= %d", types.ErrConflict, len(stepRows), op.MaxAffected)
+			}
+			res.Results = append(res.Results, types.TxOpResult{Op: op.Op, Table: op.Table, Rows: stepRows})
+
+		case types.TxOpDelete:
+			stepRows := make([]types.RowRecord, 0)
+			for pk, rec := range m.rows[op.Table] {
+				if !matchesFilters(rec, op.Filters) {
+					continue
+				}
+				delete(m.rows[op.Table], pk)
+				stepRows = append(stepRows, rec)
+			}
+			if op.MinAffected > 0 && len(stepRows) < op.MinAffected {
+				rollback()
+				return types.TxResult{}, fmt.Errorf("%w: matched %d rows, need >= %d", types.ErrConflict, len(stepRows), op.MinAffected)
+			}
+			if op.MaxAffected > 0 && len(stepRows) > op.MaxAffected {
+				rollback()
+				return types.TxResult{}, fmt.Errorf("%w: matched %d rows, need <= %d", types.ErrConflict, len(stepRows), op.MaxAffected)
+			}
+			res.Results = append(res.Results, types.TxOpResult{Op: op.Op, Table: op.Table, Rows: stepRows})
+
+		default:
+			rollback()
+			return types.TxResult{}, types.ErrValidation
+		}
+	}
+
+	return res, nil
+}
+
 func (m *mockEngine) Subscribe(table string) (<-chan types.ChangeEvent, func()) {
 	ch := make(chan types.ChangeEvent, 32)
 	m.mu.Lock()
@@ -329,6 +484,16 @@ func (m *mockEngine) CheckpointNow(ctx context.Context) error {
 	return nil
 }
 
+func (m *mockEngine) Rekey(ctx context.Context) error {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.fenced {
+		return types.ErrFenced
+	}
+	m.rekeyCalls++
+	return nil
+}
+
 func (m *mockEngine) Stats() types.EngineStats {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
@@ -343,6 +508,7 @@ func (m *mockEngine) Stats() types.EngineStats {
 	return types.EngineStats{
 		Epoch:         1,
 		CheckpointSeq: m.checkpointSeq,
+		Fenced:        m.fenced,
 		Tables:        tables,
 		Bots:          m.tr.BotStats(),
 		TransportName: m.tr.Name(),
@@ -408,7 +574,7 @@ func matchesFilters(rec types.RowRecord, filters []types.FilterCondition) bool {
 	return true
 }
 
-func newTestAPI(t *testing.T) (*Server, *mockEngine, *transport.MockTransport) {
+func newTestAPIWithConfig(t *testing.T, authCfg auth.Config, srvCfg ServerConfig) (*Server, *mockEngine, *transport.MockTransport) {
 	t.Helper()
 	tr := transport.NewMockTransport(2)
 	topicID, err := tr.CreateTopic(context.Background(), "#_storage")
@@ -419,29 +585,48 @@ func newTestAPI(t *testing.T) (*Server, *mockEngine, *transport.MockTransport) {
 	store := storage.NewService(eng, tr)
 	hub := realtime.NewHub(eng)
 	hub.PingInterval = 50 * time.Millisecond
-	authn := auth.New(auth.Config{
-		ServiceKey: "test-service-key",
-		AnonKey:    "test-anon-key",
-	})
+	if authCfg.ServiceKey == "" {
+		authCfg.ServiceKey = "test-service-key"
+	}
+	if authCfg.AnonKey == "" {
+		authCfg.AnonKey = "test-anon-key"
+	}
+	authn := auth.New(authCfg)
 	studioStub := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("STUDIO:" + r.URL.Path))
 	})
-	srv := NewServer(eng, tr, store, hub, authn, studioStub)
+	if srvCfg.Metrics == nil && srvCfg.ExposeMetrics {
+		srvCfg.Metrics = metrics.New(eng, store)
+	}
+	srv := NewServerWithConfig(eng, tr, store, hub, authn, studioStub, srvCfg)
 	return srv, eng, tr
 }
 
-func TestHealthCORSAndStudioMount(t *testing.T) {
-	srv, _, _ := newTestAPI(t)
+func newTestAPI(t *testing.T) (*Server, *mockEngine, *transport.MockTransport) {
+	t.Helper()
+	return newTestAPIWithConfig(t, auth.Config{
+		ServiceKey:           "test-service-key",
+		AnonKey:              "test-anon-key",
+		AllowAnonymousStudio: true,
+		AllowQueryAPIKey:     true,
+	}, ServerConfig{})
+}
 
-	// Health (unauthenticated)
+func TestHealthCORSAndStudioMount(t *testing.T) {
+	srv, eng, _ := newTestAPI(t)
+
+	// Health (unauthenticated), strict CORS => NO wildcard '*', Referrer-Policy set
 	rec := httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200, got %d", rec.Code)
 	}
-	if rec.Header().Get("Access-Control-Allow-Origin") != "*" {
-		t.Fatal("missing CORS allow-origin header")
+	if rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("expected no wildcard CORS header by default, got %q", rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+	if rec.Header().Get("Referrer-Policy") != "no-referrer" {
+		t.Fatalf("expected Referrer-Policy: no-referrer, got %q", rec.Header().Get("Referrer-Policy"))
 	}
 	var h map[string]any
 	_ = json.Unmarshal(rec.Body.Bytes(), &h)
@@ -449,14 +634,78 @@ func TestHealthCORSAndStudioMount(t *testing.T) {
 		t.Fatalf("unexpected health body: %v", h)
 	}
 
-	// Preflight OPTIONS
+	// /health/live & /health/ready
 	rec = httptest.NewRecorder()
-	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodOptions, "/rest/v1/users", nil))
-	if rec.Code != http.StatusNoContent {
-		t.Fatalf("expected 204 for OPTIONS, got %d", rec.Code)
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health/live", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /health/live, got %d", rec.Code)
 	}
 
-	// Root redirect to /studio/
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /health/ready, got %d", rec.Code)
+	}
+
+	// When fenced, /health/ready MUST return 503
+	eng.mu.Lock()
+	eng.fenced = true
+	eng.mu.Unlock()
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health/ready", nil))
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for fenced /health/ready, got %d", rec.Code)
+	}
+	eng.mu.Lock()
+	eng.fenced = false
+	eng.mu.Unlock()
+
+	// Disallowed cross-origin preflight OPTIONS -> 403 without ACAO
+	optReq := httptest.NewRequest(http.MethodOptions, "/rest/v1/users", nil)
+	optReq.Header.Set("Origin", "https://evil.example")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, optReq)
+	if rec.Code != http.StatusForbidden || rec.Header().Get("Access-Control-Allow-Origin") != "" {
+		t.Fatalf("expected 403 and empty ACAO for disallowed origin, got %d %q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// Configured AllowedOrigins reflects only matching origin
+	corsSrv, _, _ := newTestAPIWithConfig(t, auth.Config{AllowAnonymousStudio: false}, ServerConfig{
+		AllowedOrigins: []string{"https://app.example.com"},
+	})
+	req := httptest.NewRequest(http.MethodOptions, "/rest/v1/users", nil)
+	req.Header.Set("Origin", "https://app.example.com")
+	rec = httptest.NewRecorder()
+	corsSrv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusNoContent || rec.Header().Get("Access-Control-Allow-Origin") != "https://app.example.com" {
+		t.Fatalf("expected 204 and matching ACAO, got %d %q", rec.Code, rec.Header().Get("Access-Control-Allow-Origin"))
+	}
+
+	// Studio auth gating when AllowAnonymousStudio == false
+	rec = httptest.NewRecorder()
+	corsSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/studio/app.js", nil))
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on studio when AllowAnonymousStudio=false, got %d", rec.Code)
+	}
+	authStudioReq := httptest.NewRequest(http.MethodGet, "/studio/app.js", nil)
+	authStudioReq.Header.Set("apikey", "test-service-key")
+	rec = httptest.NewRecorder()
+	corsSrv.ServeHTTP(rec, authStudioReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on studio with valid key, got %d", rec.Code)
+	}
+
+	// DisableStudio == true -> /studio/ returns 404
+	noStudioSrv, _, _ := newTestAPIWithConfig(t, auth.Config{AllowAnonymousStudio: true}, ServerConfig{
+		DisableStudio: true,
+	})
+	rec = httptest.NewRecorder()
+	noStudioSrv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/studio/", nil))
+	if rec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when DisableStudio=true, got %d", rec.Code)
+	}
+
+	// Root redirect to /studio/ when Studio enabled
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/", nil))
 	if rec.Code != http.StatusFound || rec.Header().Get("Location") != "/studio/" {
@@ -472,7 +721,7 @@ func TestHealthCORSAndStudioMount(t *testing.T) {
 }
 
 func TestAdminEndpointsAndAuth(t *testing.T) {
-	srv, _, _ := newTestAPI(t)
+	srv, eng, _ := newTestAPI(t)
 
 	// Anon forbidden on admin
 	req := httptest.NewRequest(http.MethodGet, "/admin/v1/tables", nil)
@@ -519,13 +768,31 @@ func TestAdminEndpointsAndAuth(t *testing.T) {
 		t.Fatalf("expected 200 alter table, got %d: %s", rec.Code, rec.Body.String())
 	}
 
-	// Checkpoint & Stats
+	// Checkpoint, Rekey & Stats
 	req = httptest.NewRequest(http.MethodPost, "/admin/v1/checkpoint", nil)
 	req.Header.Set("apikey", "test-service-key")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 checkpoint, got %d", rec.Code)
+	}
+
+	// Anon forbidden on /admin/v1/rekey
+	req = httptest.NewRequest(http.MethodPost, "/admin/v1/rekey", nil)
+	req.Header.Set("apikey", "test-anon-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for anon on rekey, got %d", rec.Code)
+	}
+
+	// Service allowed on /admin/v1/rekey
+	req = httptest.NewRequest(http.MethodPost, "/admin/v1/rekey", nil)
+	req.Header.Set("apikey", "test-service-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || eng.rekeyCalls != 1 {
+		t.Fatalf("expected 200 rekey and 1 call, got code=%d calls=%d", rec.Code, eng.rekeyCalls)
 	}
 
 	req = httptest.NewRequest(http.MethodGet, "/admin/v1/stats", nil)
@@ -547,7 +814,6 @@ func TestAdminEndpointsAndAuth(t *testing.T) {
 func TestRestCRUDFiltersOptimisticLockAndACL(t *testing.T) {
 	srv, eng, _ := newTestAPI(t)
 
-	// Create table with public_read=true, public_write=false
 	_, err := eng.CreateTable(context.Background(), types.TableSchema{
 		Name:   "users",
 		Strict: true,
@@ -603,9 +869,10 @@ func TestRestCRUDFiltersOptimisticLockAndACL(t *testing.T) {
 		t.Fatalf("expected 201 empty body for return=minimal, got %d %q", rec.Code, rec.Body.String())
 	}
 
-	// Anon SELECT with PostgREST filters, order, limit, select, count
-	req = httptest.NewRequest(http.MethodGet, "/rest/v1/users?age=gte.25&name=in.(Alice,Charlie,Dana)&select=name,age&order=age.desc&limit=2&count=exact", nil)
+	// Anon SELECT with PostgREST filters, order, limit, select, Prefer: count=exact
+	req = httptest.NewRequest(http.MethodGet, "/rest/v1/users?age=gte.25&name=in.(Alice,Charlie,Dana)&select=name,age&order=age.desc&limit=2", nil)
 	req.Header.Set("apikey", "test-anon-key")
+	req.Header.Set("Prefer", "count=exact")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -620,13 +887,30 @@ func TestRestCRUDFiltersOptimisticLockAndACL(t *testing.T) {
 		t.Fatalf("unexpected select rows: %+v", rows)
 	}
 
-	// is.null filter
+	// SELECT without count=exact MUST NOT emit X-Total-Count
 	req = httptest.NewRequest(http.MethodGet, "/rest/v1/users?big=is.null", nil)
 	req.Header.Set("apikey", "test-anon-key")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Header().Get("X-Total-Count") != "2" {
-		t.Fatalf("expected 2 rows with big=is.null, got code=%d count=%s", rec.Code, rec.Header().Get("X-Total-Count"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for big=is.null, got %d", rec.Code)
+	}
+	if rec.Header().Get("X-Total-Count") != "" {
+		t.Fatalf("expected empty X-Total-Count when count=exact not requested, got %q", rec.Header().Get("X-Total-Count"))
+	}
+	var nullRows []map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &nullRows)
+	if len(nullRows) != 2 {
+		t.Fatalf("expected 2 rows with big=is.null, got %d", len(nullRows))
+	}
+
+	// Verify 64-bit integer precision preserved via AppendRowJSON streaming in SELECT
+	req = httptest.NewRequest(http.MethodGet, "/rest/v1/users?name=eq.Alice", nil)
+	req.Header.Set("apikey", "test-anon-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if !strings.Contains(rec.Body.String(), "9007199254740993") {
+		t.Fatalf("expected exact 64-bit int in streamed SELECT response: %s", rec.Body.String())
 	}
 
 	// PATCH without filter rejected (safety guard)
@@ -678,6 +962,180 @@ func TestRestCRUDFiltersOptimisticLockAndACL(t *testing.T) {
 	}
 }
 
+func TestRestDoSGuardrails(t *testing.T) {
+	srv, eng, _ := newTestAPI(t)
+	_, err := eng.CreateTable(context.Background(), types.TableSchema{
+		Name:   "items",
+		Strict: true,
+		ACL:    types.TableACL{PublicRead: true, PublicWrite: false},
+		Columns: []types.ColumnDef{
+			{Name: "id", Type: types.ColSerial, PrimaryKey: true},
+			{Name: "val", Type: types.ColInt},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateTable: %v", err)
+	}
+
+	// Insert 120 rows via engine and verify default limit = 100
+	rows := make([]map[string]any, 120)
+	for i := range rows {
+		rows[i] = map[string]any{"val": i}
+	}
+	if _, err := eng.Insert(context.Background(), "items", rows, types.WriteOpts{}); err != nil {
+		t.Fatalf("seed rows: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/rest/v1/items", nil)
+	req.Header.Set("apikey", "test-anon-key")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("default limit query failed: %d", rec.Code)
+	}
+	var got []map[string]any
+	_ = json.Unmarshal(rec.Body.Bytes(), &got)
+	if len(got) != 100 {
+		t.Fatalf("expected default limit 100 rows, got %d", len(got))
+	}
+
+	// limit > 1000 -> 400
+	req = httptest.NewRequest(http.MethodGet, "/rest/v1/items?limit=1001", nil)
+	req.Header.Set("apikey", "test-anon-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for limit=1001, got %d", rec.Code)
+	}
+
+	// in.(...) > 500 items -> 400
+	var sb strings.Builder
+	for i := 0; i < 501; i++ {
+		if i > 0 {
+			sb.WriteByte(',')
+		}
+		sb.WriteString(strconv.Itoa(i))
+	}
+	req = httptest.NewRequest(http.MethodGet, "/rest/v1/items?val=in.("+sb.String()+")", nil)
+	req.Header.Set("apikey", "test-anon-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for 501-item in.() filter, got %d", rec.Code)
+	}
+
+	// Batch insert > 500 rows -> 400
+	tooMany := make([]map[string]any, 501)
+	for i := range tooMany {
+		tooMany[i] = map[string]any{"val": i}
+	}
+	bodyBytes, _ := json.Marshal(tooMany)
+	req = httptest.NewRequest(http.MethodPost, "/rest/v1/items", bytes.NewReader(bodyBytes))
+	req.Header.Set("apikey", "test-service-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for 501-row batch insert, got %d", rec.Code)
+	}
+}
+
+func TestRestAtomicTxEndpoint(t *testing.T) {
+	srv, eng, _ := newTestAPI(t)
+
+	_, _ = eng.CreateTable(context.Background(), types.TableSchema{
+		Name:   "accounts",
+		Strict: true,
+		ACL:    types.TableACL{PublicRead: false, PublicWrite: false},
+		Columns: []types.ColumnDef{
+			{Name: "id", Type: types.ColSerial, PrimaryKey: true},
+			{Name: "name", Type: types.ColString, NotNull: true},
+			{Name: "balance_cents", Type: types.ColInt, NotNull: true},
+		},
+	})
+	_, _ = eng.CreateTable(context.Background(), types.TableSchema{
+		Name:   "ledger",
+		Strict: true,
+		ACL:    types.TableACL{PublicRead: false, PublicWrite: false},
+		Columns: []types.ColumnDef{
+			{Name: "id", Type: types.ColSerial, PrimaryKey: true},
+			{Name: "account_id", Type: types.ColInt, NotNull: true},
+			{Name: "delta", Type: types.ColInt, NotNull: true},
+		},
+	})
+	_, _ = eng.Insert(context.Background(), "accounts", []map[string]any{
+		{"name": "Alice", "balance_cents": 5000},
+		{"name": "Bob", "balance_cents": 1000},
+	}, types.WriteOpts{})
+
+	// Anon rejected by CanWriteTable ACL
+	txPayload := `{
+		"ops": [
+			{"op":"update","table":"accounts","filters":[{"column":"id","op":"eq","value":1},{"column":"balance_cents","op":"gte","value":2400}],"inc":{"balance_cents":-2400},"min_affected":1},
+			{"op":"update","table":"accounts","filters":{"id":"eq.2"},"inc":{"balance_cents":2400},"min_affected":1},
+			{"op":"insert","table":"ledger","rows":[{"account_id":1,"delta":-2400},{"account_id":2,"delta":2400}]}
+		]
+	}`
+	req := httptest.NewRequest(http.MethodPost, "/rest/v1/tx", strings.NewReader(txPayload))
+	req.Header.Set("apikey", "test-anon-key")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for anon tx on private table, got %d", rec.Code)
+	}
+
+	// Service executes atomic transfer with both array filter and PostgREST map filter
+	req = httptest.NewRequest(http.MethodPost, "/rest/v1/tx", strings.NewReader(txPayload))
+	req.Header.Set("apikey", "test-service-key")
+	req.Header.Set("X-TGDB-Durability", "sync")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 tx, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	var txOut txResultJSON
+	if err := json.Unmarshal(rec.Body.Bytes(), &txOut); err != nil {
+		t.Fatalf("unmarshal tx result: %v", err)
+	}
+	if txOut.TxID == "" || len(txOut.Results) != 3 {
+		t.Fatalf("unexpected tx result: %+v", txOut)
+	}
+	if txOut.Results[0].Rows[0]["balance_cents"] != float64(2600) {
+		t.Fatalf("expected Alice balance 2600, got %v", txOut.Results[0].Rows[0]["balance_cents"])
+	}
+	if txOut.Results[1].Rows[0]["balance_cents"] != float64(3400) {
+		t.Fatalf("expected Bob balance 3400, got %v", txOut.Results[1].Rows[0]["balance_cents"])
+	}
+
+	// Conflict rollback when min_affected fails (insufficient balance)
+	badTx := `{
+		"ops": [
+			{"op":"update","table":"accounts","filters":[{"column":"id","op":"eq","value":1},{"column":"balance_cents","op":"gte","value":99999}],"inc":{"balance_cents":-99999},"min_affected":1}
+		]
+	}`
+	req = httptest.NewRequest(http.MethodPost, "/rest/v1/tx", strings.NewReader(badTx))
+	req.Header.Set("apikey", "test-service-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 conflict on min_affected miss, got %d: %s", rec.Code, rec.Body.String())
+	}
+
+	// > 50 ops rejected with 400
+	ops51 := make([]map[string]any, 51)
+	for i := range ops51 {
+		ops51[i] = map[string]any{"op": "insert", "table": "ledger", "rows": []map[string]any{{"account_id": 1, "delta": 1}}}
+	}
+	b51, _ := json.Marshal(map[string]any{"ops": ops51})
+	req = httptest.NewRequest(http.MethodPost, "/rest/v1/tx", bytes.NewReader(b51))
+	req.Header.Set("apikey", "test-service-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >50 tx ops, got %d", rec.Code)
+	}
+}
+
 func TestStorageEndpoints(t *testing.T) {
 	srv, _, _ := newTestAPI(t)
 
@@ -692,21 +1150,72 @@ func TestStorageEndpoints(t *testing.T) {
 		}
 	}
 
-	// Raw upload to public bucket
-	req := httptest.NewRequest(http.MethodPost, "/storage/v1/object/public-assets/hello/readme.txt", strings.NewReader("public hello"))
+	// P0 ACL: anon CANNOT list buckets, upload, delete, or read private buckets
+	req := httptest.NewRequest(http.MethodGet, "/storage/v1/bucket", nil)
+	req.Header.Set("apikey", "test-anon-key")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for anon listing buckets, got %d", rec.Code)
+	}
+
+	req = httptest.NewRequest(http.MethodPost, "/storage/v1/object/public-assets/hack.txt", strings.NewReader("nope"))
+	req.Header.Set("apikey", "test-anon-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for anon uploading object, got %d", rec.Code)
+	}
+
+	// Raw upload to public bucket with service key
+	req = httptest.NewRequest(http.MethodPost, "/storage/v1/object/public-assets/hello/readme.txt", strings.NewReader("public hello"))
 	req.Header.Set("apikey", "test-service-key")
 	req.Header.Set("Content-Type", "text/plain")
-	rec := httptest.NewRecorder()
+	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusCreated {
 		t.Fatalf("raw upload failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// Unauthenticated download of public object succeeds
+	// Unauthenticated download of public object succeeds with XSS defense headers & ETag
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/storage/v1/object/public-assets/hello/readme.txt", nil))
 	if rec.Code != http.StatusOK || rec.Body.String() != "public hello" || rec.Header().Get("Content-Type") != "text/plain" {
 		t.Fatalf("public download failed: %d ct=%q body=%q", rec.Code, rec.Header().Get("Content-Type"), rec.Body.String())
+	}
+	if rec.Header().Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing nosniff header: %q", rec.Header().Get("X-Content-Type-Options"))
+	}
+	if rec.Header().Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+		t.Fatalf("missing CSP sandbox header: %q", rec.Header().Get("Content-Security-Policy"))
+	}
+	etag := rec.Header().Get("ETag")
+	if etag == "" {
+		t.Fatal("missing ETag header")
+	}
+
+	// Early 304 Not Modified when If-None-Match matches ETag
+	condReq := httptest.NewRequest(http.MethodGet, "/storage/v1/object/public-assets/hello/readme.txt", nil)
+	condReq.Header.Set("If-None-Match", etag)
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, condReq)
+	if rec.Code != http.StatusNotModified || rec.Body.Len() != 0 {
+		t.Fatalf("expected 304 empty body on matching ETag, got %d len=%d", rec.Code, rec.Body.Len())
+	}
+
+	// P0 Stored XSS: SVG / HTML / JS / XML MUST force Content-Disposition: attachment
+	req = httptest.NewRequest(http.MethodPost, "/storage/v1/object/public-assets/xss.html", strings.NewReader("<script>alert(1)</script>"))
+	req.Header.Set("apikey", "test-service-key")
+	req.Header.Set("Content-Type", "text/html; charset=utf-8")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("html upload failed: %d", rec.Code)
+	}
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/storage/v1/object/public-assets/xss.html", nil))
+	if rec.Code != http.StatusOK || rec.Header().Get("Content-Disposition") != "attachment" {
+		t.Fatalf("expected Content-Disposition: attachment for text/html, got code=%d disp=%q", rec.Code, rec.Header().Get("Content-Disposition"))
 	}
 
 	// Multipart upload to private bucket
@@ -732,16 +1241,33 @@ func TestStorageEndpoints(t *testing.T) {
 		t.Fatalf("expected 401 for unauth private download, got %d", rec.Code)
 	}
 
-	// Authenticated download of private object -> 200
+	// Anon download & list of private bucket -> 403 Forbidden!
 	req = httptest.NewRequest(http.MethodGet, "/storage/v1/object/private-docs/dir/secret.txt", nil)
 	req.Header.Set("apikey", "test-anon-key")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
-	if rec.Code != http.StatusOK || rec.Body.String() != "top secret" {
-		t.Fatalf("auth private download failed: %d %q", rec.Code, rec.Body.String())
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for anon private download, got %d", rec.Code)
 	}
 
-	// List objects with prefix
+	req = httptest.NewRequest(http.MethodGet, "/storage/v1/object/list/private-docs", nil)
+	req.Header.Set("apikey", "test-anon-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for anon private list, got %d", rec.Code)
+	}
+
+	// Service download of private object -> 200
+	req = httptest.NewRequest(http.MethodGet, "/storage/v1/object/private-docs/dir/secret.txt", nil)
+	req.Header.Set("apikey", "test-service-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK || rec.Body.String() != "top secret" {
+		t.Fatalf("service private download failed: %d %q", rec.Code, rec.Body.String())
+	}
+
+	// List objects in public bucket with prefix
 	req = httptest.NewRequest(http.MethodGet, "/storage/v1/object/list/public-assets?prefix=hello/", nil)
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
@@ -754,7 +1280,16 @@ func TestStorageEndpoints(t *testing.T) {
 		t.Fatalf("unexpected listed objects: %+v", objs)
 	}
 
-	// DELETE object
+	// Anon DELETE object -> 403
+	req = httptest.NewRequest(http.MethodDelete, "/storage/v1/object/public-assets/hello/readme.txt", nil)
+	req.Header.Set("apikey", "test-anon-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for anon delete object, got %d", rec.Code)
+	}
+
+	// Service DELETE object -> 200
 	req = httptest.NewRequest(http.MethodDelete, "/storage/v1/object/public-assets/hello/readme.txt", nil)
 	req.Header.Set("apikey", "test-service-key")
 	rec = httptest.NewRecorder()
@@ -763,9 +1298,9 @@ func TestStorageEndpoints(t *testing.T) {
 		t.Fatalf("delete object failed: %d %s", rec.Code, rec.Body.String())
 	}
 
-	// List & delete bucket
+	// Service list & delete bucket -> 200
 	req = httptest.NewRequest(http.MethodGet, "/storage/v1/bucket", nil)
-	req.Header.Set("apikey", "test-anon-key")
+	req.Header.Set("apikey", "test-service-key")
 	rec = httptest.NewRecorder()
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
@@ -777,6 +1312,135 @@ func TestStorageEndpoints(t *testing.T) {
 	srv.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("delete bucket failed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestErrorSanitizationAndFenced(t *testing.T) {
+	srv, eng, _ := newTestAPI(t)
+	_, _ = eng.CreateTable(context.Background(), types.TableSchema{
+		Name:   "secret_tbl",
+		Strict: true,
+		ACL:    types.TableACL{PublicRead: true},
+		Columns: []types.ColumnDef{
+			{Name: "id", Type: types.ColSerial, PrimaryKey: true},
+		},
+	})
+
+	// Internal error containing sensitive bot token URL MUST NEVER leak to HTTP client
+	eng.mu.Lock()
+	eng.injectQueryErr = errors.New(`Post "https://api.telegram.org/bot123456:SUPER_SECRET_TOKEN/sendMessage": dial tcp timeout`)
+	eng.mu.Unlock()
+
+	req := httptest.NewRequest(http.MethodGet, "/rest/v1/secret_tbl", nil)
+	req.Header.Set("apikey", "test-anon-key")
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("expected 500, got %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "SUPER_SECRET_TOKEN") || strings.Contains(body, "api.telegram.org") {
+		t.Fatalf("raw internal error leaked to client: %s", body)
+	}
+	var eb errorBody
+	_ = json.Unmarshal(rec.Body.Bytes(), &eb)
+	if eb.Code != "internal_error" || eb.Error != "internal server error" || eb.RequestID == "" {
+		t.Fatalf("unexpected sanitized error body: %+v", eb)
+	}
+
+	// ErrFenced -> 503 with code "fenced"
+	eng.mu.Lock()
+	eng.injectQueryErr = types.ErrFenced
+	eng.mu.Unlock()
+
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 for ErrFenced, got %d", rec.Code)
+	}
+	_ = json.Unmarshal(rec.Body.Bytes(), &eb)
+	if eb.Code != "fenced" {
+		t.Fatalf("expected code=fenced, got %+v", eb)
+	}
+}
+
+func TestRateLimiterAndTrustedProxies(t *testing.T) {
+	srv, _, _ := newTestAPIWithConfig(t, auth.Config{AllowAnonymousStudio: true}, ServerConfig{
+		RateLimitRPS:   1,
+		RateLimitBurst: 2,
+		TrustedProxies: []string{"10.0.0.0/8"},
+	})
+
+	// Untrusted RemoteAddr cannot bypass rate limit via spoofed X-Forwarded-For
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/health/live", nil)
+		req.RemoteAddr = "198.51.100.10:12345"
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+1))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if i < 2 && rec.Code != http.StatusOK {
+			t.Fatalf("req %d expected 200, got %d", i, rec.Code)
+		}
+		if i == 2 && rec.Code != http.StatusTooManyRequests {
+			t.Fatalf("req %d expected 429 despite spoofed XFF, got %d", i, rec.Code)
+		}
+	}
+
+	// Trusted proxy RemoteAddr honors X-Forwarded-For per distinct client IP
+	for i := 0; i < 3; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/health/live", nil)
+		req.RemoteAddr = "10.0.1.5:443"
+		req.Header.Set("X-Forwarded-For", fmt.Sprintf("203.0.113.%d", i+50))
+		rec := httptest.NewRecorder()
+		srv.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("trusted proxy distinct client %d expected 200, got %d", i, rec.Code)
+		}
+	}
+
+	// Verify bounded LRU cap <= 4096 tracked IPs
+	lim := newIPRateLimiter(10, 10, nil)
+	for i := 0; i < 4500; i++ {
+		req := httptest.NewRequest(http.MethodGet, "/health/live", nil)
+		req.RemoteAddr = fmt.Sprintf("192.0.%d.%d:1234", (i/250)%255, i%250)
+		lim.allow(req)
+	}
+	if lim.trackedCount() > maxRateLimitTrackedIPs {
+		t.Fatalf("LRU exceeded max cap: got %d > %d", lim.trackedCount(), maxRateLimitTrackedIPs)
+	}
+}
+
+func TestMetricsEndpointAndTelemetry(t *testing.T) {
+	srv, _, _ := newTestAPIWithConfig(t, auth.Config{AllowAnonymousStudio: true}, ServerConfig{
+		ExposeMetrics: true,
+	})
+
+	// Hit an endpoint so metrics collector records it
+	rec := httptest.NewRecorder()
+	srv.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("health failed: %d", rec.Code)
+	}
+
+	// Anon forbidden on /metrics
+	req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("apikey", "test-anon-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for anon on /metrics, got %d", rec.Code)
+	}
+
+	// Service allowed on /metrics
+	req = httptest.NewRequest(http.MethodGet, "/metrics", nil)
+	req.Header.Set("apikey", "test-service-key")
+	rec = httptest.NewRecorder()
+	srv.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /metrics, got %d", rec.Code)
+	}
+	if !strings.Contains(rec.Body.String(), `tgdb_epoch`) || !strings.Contains(rec.Body.String(), `/health`) {
+		t.Fatalf("expected prometheus metrics output with tgdb_epoch and /health, got:\n%s", rec.Body.String())
 	}
 }
 
@@ -797,6 +1461,7 @@ func TestMapErrorStatuses(t *testing.T) {
 		{types.ErrCheckpointPinClobbered, http.StatusConflict},
 		{types.ErrPayloadTooLarge, http.StatusRequestEntityTooLarge},
 		{types.ErrRateLimited, http.StatusTooManyRequests},
+		{types.ErrFenced, http.StatusServiceUnavailable},
 		{io.ErrUnexpectedEOF, http.StatusInternalServerError},
 	}
 	for _, tc := range cases {
@@ -807,7 +1472,7 @@ func TestMapErrorStatuses(t *testing.T) {
 	}
 }
 
-func TestRealtimeEndpoints(t *testing.T) {
+func TestRealtimeEndpointsAndWSACL(t *testing.T) {
 	srv, eng, _ := newTestAPI(t)
 	_, _ = eng.CreateTable(context.Background(), types.TableSchema{
 		Name:   "events",
@@ -816,6 +1481,15 @@ func TestRealtimeEndpoints(t *testing.T) {
 		Columns: []types.ColumnDef{
 			{Name: "id", Type: types.ColSerial, PrimaryKey: true},
 			{Name: "msg", Type: types.ColString},
+		},
+	})
+	_, _ = eng.CreateTable(context.Background(), types.TableSchema{
+		Name:   "secrets",
+		Strict: true,
+		ACL:    types.TableACL{PublicRead: false},
+		Columns: []types.ColumnDef{
+			{Name: "id", Type: types.ColSerial, PrimaryKey: true},
+			{Name: "secret", Type: types.ColString},
 		},
 	})
 
@@ -872,7 +1546,50 @@ func TestRealtimeEndpoints(t *testing.T) {
 	}
 	cancel()
 
-	// Authenticated WebSocket via ?apikey=
+	// P0 WS ACL bypass test: anon connects to public table "events", then tries
+	// dynamic subscribe to private table "secrets" and "*" -> MUST NOT receive secret events!
+	anonWSURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/realtime/v1/ws?table=events"
+	anonHdr := http.Header{"Authorization": []string{"Bearer test-anon-key"}}
+	anonConn, _, err := websocket.DefaultDialer.Dial(anonWSURL, anonHdr)
+	if err != nil {
+		t.Fatalf("anon WS dial failed: %v", err)
+	}
+	defer anonConn.Close()
+
+	// Attempt to subscribe to private table & wildcard
+	_ = anonConn.WriteJSON(map[string]string{"action": "subscribe", "table": "secrets"})
+	_ = anonConn.WriteJSON(map[string]string{"action": "subscribe", "table": "*"})
+	time.Sleep(30 * time.Millisecond)
+
+	// Insert into private table, then insert into public table
+	_, _ = eng.Insert(context.Background(), "secrets", []map[string]any{{"secret": "top-secret-password"}}, types.WriteOpts{})
+	_, _ = eng.Insert(context.Background(), "events", []map[string]any{{"msg": "public-marker"}}, types.WriteOpts{})
+
+	// Read frames until we see the public-marker; we expect forbidden error frames
+	// for "secrets"/"*" and MUST NEVER see a ChangeEvent (op/record) for "secrets"!
+	_ = anonConn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	gotForbidden := false
+	for {
+		var raw map[string]any
+		if err := anonConn.ReadJSON(&raw); err != nil {
+			t.Fatalf("anon WS read failed: %v", err)
+		}
+		if raw["type"] == "error" && raw["error"] == "forbidden" {
+			gotForbidden = true
+			continue
+		}
+		if raw["table"] == "secrets" {
+			t.Fatalf("SECURITY FAILURE: anon WS received private table change event: %+v", raw)
+		}
+		if raw["table"] == "events" && raw["op"] == string(types.OpInsert) {
+			break
+		}
+	}
+	if !gotForbidden {
+		t.Fatal("expected forbidden error frame when anon attempted to subscribe to private table")
+	}
+
+	// Authenticated WebSocket with service_role receives events normally
 	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/realtime/v1/ws?table=events&apikey=test-service-key"
 	conn, _, err := websocket.DefaultDialer.Dial(wsURL, nil)
 	if err != nil {

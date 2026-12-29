@@ -19,16 +19,12 @@ A single-binary, **Supabase-like Database Server** written in **Go**, backed by 
 
 ### Key Capabilities
 
-- **Multi-Bot Worker Pool (1..N Bots):** Parallel writes across multiple bots in the same Supergroup with per-bot token buckets, supergroup AIMD governor, `429 Retry-After` circuit breaker, immutable numeric `BotID` ownership, Hybrid In-Place Edit + Copy-on-Write Re-home, and cross-bot `file_id` rescue.
-- **Telegram Bot-to-Bot Isolation Aware:** Handles Telegram's supergroup bot isolation natively (same-bot `PinManifest`, parallel all-bot `LoadManifest`, `msgID → ownerBotID` routing for reads/deletes, and multi-bot `ScanGap` with service-message short-circuiting).
-- **Real Schema & Query Engine:** 8 typed columns (`string`, `int` with full int64 precision, `float`, `bool`, `uuid` UUIDv7, `serial`, `timestamp`, `json`), `strict` vs schemaless tables, `primary_key`, `not_null`, `unique` (SQL NULL semantics), `default`, `index`, `references` (`RESTRICT`), and lazy `_sv` schema evolution.
-- **Lock-Free Reads & Fast Cold Boot:** Copy-on-Write `tidwall/btree` snapshots for lock-free `SELECT`s, incremental per-table gzipped shards (reusing clean shards across restarts), `#_sys` delta WAL + `ScanGap` crash recovery, epoch split-brain fence, and pin-clobber guard.
-- **Supabase-Style APIs & Embedded Studio:**
-  - PostgREST-compatible `/rest/v1/{table}` (`eq, neq, gt, gte, lt, lte, like, ilike, in, is`, `select`, `order`, `limit`, `offset`, `sync|async` durability, `If-Match` optimistic locking)
-  - Admin DDL & Ops (`/admin/v1/tables`, `/admin/v1/checkpoint`, `/admin/v1/stats`, `/health`)
-  - Realtime streaming (`/realtime/v1/sse` & `/realtime/v1/ws`)
-  - Object Storage buckets (`/storage/v1/bucket`, `/storage/v1/object/{bucket}/{path}`)
-  - Single-binary offline **Web Studio UI** at `/studio/`
+- **Zero Local SSD/HDD Wear:** 0 bytes/day written to local disk — lock-free RAM CoW B-Trees, pooled zero-map `AppendRowJSON`, and a **RAM-only LRU blob cache** (`ETag`/`304` + `singleflight`) serve reads & images in **sub-millisecond** latency while Telegram acts as the durable cloud store.
+- **Multi-Bot Worker Pool (1..N Bots):** Parallel writes across multiple bots in one Supergroup with HTTP/2 connection pooling, streaming multipart uploads, per-bot token buckets, AIMD write governor, `429` circuit breaker, token error scrubbing, Hybrid Edit + CoW Re-home, and cross-bot `file_id` rescue.
+- **Zero-Knowledge Encryption at Rest:** Optional `TGDB_ENCRYPTION_KEYS` key ring using per-record random-salt **HKDF + AES-256-GCM** (AAD-bound headers, 64 KiB-padded gzipped shards, encrypted `#_storage` blobs, and `POST /admin/v1/rekey` rotation).
+- **Atomic Multi-Table Transactions (`POST /rest/v1/tx`):** Commits multi-table `insert`/`update` (with atomic `inc` & guards)/`delete` as **one single `tx_v1` WAL message** in `#_sys` for true all-or-nothing crash recovery.
+- **Real Schema & Fast Query Engine:** 8 typed columns (`string`, int64-safe `int`, `float`, `bool`, `uuid` UUIDv7, `serial`, `timestamp`, `json`), numeric/typed PK B-Tree ordering, `ORDER BY ... LIMIT N` B-Tree early-stop, `UNIQUE` (SQL NULL semantics), `REFERENCES` (`RESTRICT`), lazy `_sv` schema evolution, and batched `#_sys` `wal_v1` async outbox with `429` backpressure.
+- **Production Hardening & Observability:** Fail-stop split-brain `Epoch` fencing, WS dynamic-subscribe ACLs, strict `nosniff` + sandbox CSP on storage downloads, strict CORS allowlist, bounded proxy-aware IP rate limiter, `/health/live`, `/health/ready`, Prometheus `/metrics`, and embedded **Web Studio UI** at `/studio/`.
 
 ---
 
@@ -108,15 +104,17 @@ tgdb/
 ├── docs/                      # ARCHITECTURE.md, API.md, TELEGRAM_SETUP.md
 ├── examples/marketplace/      # Full-stack Marketplace web app powered by TGDB
 ├── internal/
-│   ├── types/                 # Canonical Value, Envelope, RowRef, TableSchema, Query AST, Engine iface
+│   ├── types/                 # Canonical Value, AppendRowJSON, Envelope, RowRef, TableSchema, Tx, Engine iface
+│   ├── crypto/                # HKDF + AES-256-GCM key ring, 64 KiB shard padding & key rotation
 │   ├── schema/                # Schema validation, coercion, defaults, lazy _sv projection
-│   ├── engine/                # CoW B-Tree snapshots, indexes, query planner, WAL, sharded checkpointer
+│   ├── engine/                # CoW B-Tree snapshots, typed PKs, tx_v1 atomic tx, batched WAL, sharded checkpointer
 │   ├── transport/             # Transport interface + fault-injectable MockTransport
-│   │   └── telegram/          # Multi-bot BotPool, rate governor, Hybrid Edit/CoW, ScanGap, pin watcher
-│   ├── auth/                  # Constant-time service_role / anon key auth & table ACLs
-│   ├── realtime/              # SSE & WebSocket pub/sub hub
-│   ├── storage/               # /storage/v1 buckets & blobs backed by #_storage
-│   ├── api/                   # PostgREST /rest/v1, /admin/v1, /storage/v1, /realtime/v1 HTTP server
+│   │   └── telegram/          # Multi-bot BotPool, HTTP/2 pooling, streaming multipart, token scrubbing, ScanGap
+│   ├── auth/                  # SHA-256 constant-time service_role / anon key auth & table ACLs
+│   ├── realtime/              # SSE & WebSocket pub/sub hub (dynamic ACL + origin + conn caps)
+│   ├── storage/               # /storage/v1 buckets & blobs + RAM LRU cache + singleflight + encryption
+│   ├── metrics/               # Zero-dep Prometheus /metrics exporter
+│   ├── api/                   # PostgREST /rest/v1, /rest/v1/tx, /admin/v1, /storage/v1, /realtime/v1, rate limiter
 │   └── studio/                # go:embed offline dark-mode Web Studio SPA
 └── scripts/dev-marketplace.sh # Convenience runner for TGDB + Marketplace
 ```

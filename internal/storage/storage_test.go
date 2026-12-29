@@ -10,9 +10,11 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"tgdb/internal/crypto"
 	"tgdb/internal/schema"
 	"tgdb/internal/transport"
 	"tgdb/internal/types"
@@ -40,6 +42,10 @@ func (m *memEngine) StorageTopicID() int64           { return m.storageTopicID }
 func (m *memEngine) CheckpointNow(ctx context.Context) error {
 	return nil
 }
+func (m *memEngine) Rekey(ctx context.Context) error { return nil }
+func (m *memEngine) Tx(ctx context.Context, req types.TxRequest) (types.TxResult, error) {
+	return types.TxResult{}, types.ErrValidation
+}
 func (m *memEngine) Stats() types.EngineStats { return types.EngineStats{TransportName: "mock"} }
 func (m *memEngine) Subscribe(table string) (<-chan types.ChangeEvent, func()) {
 	ch := make(chan types.ChangeEvent)
@@ -63,7 +69,18 @@ func (m *memEngine) CreateTable(ctx context.Context, s types.TableSchema) (*type
 }
 
 func (m *memEngine) AlterTable(ctx context.Context, table string, patch types.SchemaPatch) (*types.TableSchema, error) {
-	return nil, types.ErrValidation
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	s, ok := m.schemas[table]
+	if !ok {
+		return nil, types.ErrTableNotFound
+	}
+	next, err := schema.ApplySchemaPatch(s, patch)
+	if err != nil {
+		return nil, err
+	}
+	m.schemas[table] = next
+	return next.Clone(), nil
 }
 
 func (m *memEngine) DropTable(ctx context.Context, table string) error {
@@ -227,6 +244,37 @@ func matchesAll(rec types.RowRecord, filters []types.FilterCondition) bool {
 	return true
 }
 
+// countingTransport wraps a Transport to count DownloadBlob calls and optionally inject delay.
+type countingTransport struct {
+	transport.Transport
+	downloadCalls atomic.Int64
+	downloadDelay time.Duration
+	uploadDelay   time.Duration
+}
+
+func (c *countingTransport) DownloadBlob(ctx context.Context, ref types.RowRef) (io.ReadCloser, error) {
+	c.downloadCalls.Add(1)
+	if c.downloadDelay > 0 {
+		select {
+		case <-time.After(c.downloadDelay):
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	return c.Transport.DownloadBlob(ctx, ref)
+}
+
+func (c *countingTransport) UploadBlob(ctx context.Context, topicID int64, name string, r io.Reader, caption string) (types.RowRef, error) {
+	if c.uploadDelay > 0 {
+		select {
+		case <-time.After(c.uploadDelay):
+		case <-ctx.Done():
+			return types.RowRef{}, ctx.Err()
+		}
+	}
+	return c.Transport.UploadBlob(ctx, topicID, name, r, caption)
+}
+
 func TestStorageBucketAndObjectLifecycle(t *testing.T) {
 	ctx := context.Background()
 	tr := transport.NewMockTransport(2)
@@ -319,6 +367,17 @@ func TestStorageBucketAndObjectLifecycle(t *testing.T) {
 		t.Fatalf("expected old blob message to be deleted on overwrite, got MessageCount=%d", tr.MessageCount())
 	}
 
+	// Download overwritten object -> cache key changed (new sha256), must return v2!
+	gotObj2, rc2, err := svc.Download(ctx, "avatars", "users/u1/bio.txt")
+	if err != nil {
+		t.Fatalf("Download v2 failed: %v", err)
+	}
+	gotBytes2, _ := io.ReadAll(rc2)
+	_ = rc2.Close()
+	if !bytes.Equal(gotBytes2, payload2) || gotObj2.SHA256 != obj2.SHA256 {
+		t.Fatalf("expected overwritten payload2, got %q", string(gotBytes2))
+	}
+
 	// Upload a second file to test prefix listing
 	if _, err := svc.Upload(ctx, "avatars", "admins/a1.txt", "text/plain", strings.NewReader("admin")); err != nil {
 		t.Fatalf("second upload failed: %v", err)
@@ -368,5 +427,301 @@ func TestStoragePayloadTooLarge(t *testing.T) {
 	oversized := bytes.NewReader(make([]byte, tr.MaxBlobBytes()+10))
 	if _, err := svc.Upload(ctx, "big", "huge.bin", "application/octet-stream", oversized); !errors.Is(err, types.ErrPayloadTooLarge) {
 		t.Fatalf("expected ErrPayloadTooLarge, got %v", err)
+	}
+}
+
+func TestHeadObjectAndRAMLRUCacheHits(t *testing.T) {
+	ctx := context.Background()
+	mockTr := transport.NewMockTransport(2)
+	topicID, _ := mockTr.CreateTopic(ctx, "#_storage")
+	tr := &countingTransport{Transport: mockTr}
+	eng := newMemEngine(topicID)
+	svc := NewServiceWithConfig(eng, tr, ServiceConfig{
+		BlobCacheMB:       4,
+		MaxCacheItemBytes: 1024 * 1024,
+	})
+
+	if _, err := svc.CreateBucket(ctx, "images", true); err != nil {
+		t.Fatalf("CreateBucket failed: %v", err)
+	}
+	payload := []byte("fake-png-bytes-0123456789")
+	uploaded, err := svc.Upload(ctx, "images", "logo.png", "image/png", bytes.NewReader(payload))
+	if err != nil {
+		t.Fatalf("Upload failed: %v", err)
+	}
+
+	// HeadObject must return metadata with 0 Telegram DownloadBlob calls.
+	head, err := svc.HeadObject(ctx, "images", "logo.png")
+	if err != nil {
+		t.Fatalf("HeadObject failed: %v", err)
+	}
+	if head.SHA256 != uploaded.SHA256 || head.Size != int64(len(payload)) || head.ContentType != "image/png" {
+		t.Fatalf("unexpected HeadObject result: %+v", head)
+	}
+	if tr.downloadCalls.Load() != 0 {
+		t.Fatalf("expected 0 Telegram DownloadBlob calls for HeadObject, got %d", tr.downloadCalls.Load())
+	}
+
+	// 5 sequential downloads must only hit Telegram ONCE (1 miss + 4 hits).
+	for i := 0; i < 5; i++ {
+		obj, rc, err := svc.Download(ctx, "images", "logo.png")
+		if err != nil {
+			t.Fatalf("Download %d failed: %v", i, err)
+		}
+		got, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			t.Fatalf("ReadAll %d failed: %v", i, err)
+		}
+		if !bytes.Equal(got, payload) || obj.SHA256 != uploaded.SHA256 {
+			t.Fatalf("Download %d mismatch", i)
+		}
+	}
+	if calls := tr.downloadCalls.Load(); calls != 1 {
+		t.Fatalf("expected exactly 1 Telegram DownloadBlob call for 5 downloads, got %d", calls)
+	}
+
+	hits, misses, bytesUsed, entries := svc.CacheStats()
+	if hits != 4 || misses != 1 || entries != 1 || bytesUsed != int64(len(payload)) {
+		t.Fatalf("unexpected CacheStats: hits=%d misses=%d bytes=%d entries=%d", hits, misses, bytesUsed, entries)
+	}
+
+	// Item exceeding MaxCacheItemBytes must bypass cache admission.
+	oversizedForCache := bytes.Repeat([]byte("A"), 2*1024*1024)
+	if _, err := svc.Upload(ctx, "images", "large.bin", "application/octet-stream", bytes.NewReader(oversizedForCache)); err != nil {
+		t.Fatalf("Upload large.bin failed: %v", err)
+	}
+	for i := 0; i < 2; i++ {
+		_, rc, err := svc.Download(ctx, "images", "large.bin")
+		if err != nil {
+			t.Fatalf("Download large.bin failed: %v", err)
+		}
+		_, _ = io.ReadAll(rc)
+		_ = rc.Close()
+	}
+	// 1 (logo.png) + 2 (large.bin uncached) = 3
+	if calls := tr.downloadCalls.Load(); calls != 3 {
+		t.Fatalf("expected oversized item to skip cache (3 total download calls), got %d", calls)
+	}
+}
+
+func TestSingleflightColdDownloadDeduplication(t *testing.T) {
+	ctx := context.Background()
+	mockTr := transport.NewMockTransport(2)
+	topicID, _ := mockTr.CreateTopic(ctx, "#_storage")
+	tr := &countingTransport{
+		Transport:     mockTr,
+		downloadDelay: 60 * time.Millisecond,
+	}
+	eng := newMemEngine(topicID)
+	svc := NewServiceWithConfig(eng, tr, ServiceConfig{
+		BlobCacheMB:       8,
+		MaxCacheItemBytes: 1024 * 1024,
+	})
+
+	if _, err := svc.CreateBucket(ctx, "public", true); err != nil {
+		t.Fatalf("CreateBucket failed: %v", err)
+	}
+	payload := []byte("popular-hero-image-content")
+	if _, err := svc.Upload(ctx, "public", "hero.webp", "image/webp", bytes.NewReader(payload)); err != nil {
+		t.Fatalf("Upload failed: %v", err)
+	}
+
+	const concurrency = 25
+	var wg sync.WaitGroup
+	errs := make(chan error, concurrency)
+	start := make(chan struct{})
+
+	for i := 0; i < concurrency; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			_, rc, err := svc.Download(ctx, "public", "hero.webp")
+			if err != nil {
+				errs <- err
+				return
+			}
+			got, err := io.ReadAll(rc)
+			_ = rc.Close()
+			if err != nil {
+				errs <- err
+				return
+			}
+			if !bytes.Equal(got, payload) {
+				errs <- errors.New("payload mismatch")
+			}
+		}()
+	}
+
+	close(start)
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Fatalf("concurrent download error: %v", err)
+	}
+	if calls := tr.downloadCalls.Load(); calls != 1 {
+		t.Fatalf("expected singleflight to deduplicate %d cold downloads into 1 Telegram call, got %d", concurrency, calls)
+	}
+}
+
+func TestEncryptedBlobUploadAndDownloadRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	mockTr := transport.NewMockTransport(2)
+	topicID, _ := mockTr.CreateTopic(ctx, "#_storage")
+	tr := &countingTransport{Transport: mockTr}
+	eng := newMemEngine(topicID)
+
+	key1 := "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+	key2 := "fedcba9876543210fedcba9876543210fedcba9876543210fedcba9876543210"
+	kr1, err := crypto.ParseKeyRing("k1:" + key1)
+	if err != nil {
+		t.Fatalf("ParseKeyRing failed: %v", err)
+	}
+
+	svc := NewServiceWithConfig(eng, tr, ServiceConfig{
+		BlobCacheMB: 4,
+		KeyRing:     kr1,
+	})
+
+	if _, err := svc.CreateBucket(ctx, "vault", false); err != nil {
+		t.Fatalf("CreateBucket failed: %v", err)
+	}
+
+	plaintext := []byte("top-secret-document-contents-12345")
+	wantSHA := sha256.Sum256(plaintext)
+	obj, err := svc.Upload(ctx, "vault", "secrets/report.txt", "text/plain", bytes.NewReader(plaintext))
+	if err != nil {
+		t.Fatalf("encrypted Upload failed: %v", err)
+	}
+	if !obj.Encrypted || obj.KeyID != "k1" {
+		t.Fatalf("expected Encrypted=true KeyID=k1, got %+v", obj)
+	}
+	if obj.SHA256 != hex.EncodeToString(wantSHA[:]) {
+		t.Fatalf("expected SHA256 of plaintext, got %q", obj.SHA256)
+	}
+	if obj.Size != int64(len(plaintext)) {
+		t.Fatalf("expected Size=%d (plaintext), got %d", len(plaintext), obj.Size)
+	}
+
+	// Verify raw blob stored in Telegram transport is ciphertext, NOT plaintext!
+	rawRC, err := mockTr.DownloadBlob(ctx, obj.Ref)
+	if err != nil {
+		t.Fatalf("raw DownloadBlob failed: %v", err)
+	}
+	rawStored, _ := io.ReadAll(rawRC)
+	_ = rawRC.Close()
+	if bytes.Contains(rawStored, plaintext) || bytes.Equal(rawStored, plaintext) {
+		t.Fatal("raw blob in transport must be encrypted ciphertext, not plaintext")
+	}
+
+	// Download via Service decrypts and caches plaintext.
+	for i := 0; i < 3; i++ {
+		gotObj, rc, err := svc.Download(ctx, "vault", "secrets/report.txt")
+		if err != nil {
+			t.Fatalf("encrypted Download %d failed: %v", i, err)
+		}
+		got, _ := io.ReadAll(rc)
+		_ = rc.Close()
+		if !bytes.Equal(got, plaintext) || !gotObj.Encrypted || gotObj.KeyID != "k1" {
+			t.Fatalf("encrypted download %d mismatch: %q (%+v)", i, string(got), gotObj)
+		}
+	}
+	if calls := tr.downloadCalls.Load(); calls != 1 {
+		t.Fatalf("expected 1 Telegram DownloadBlob call for 3 encrypted downloads, got %d", calls)
+	}
+
+	// Key rotation: new primary key k2 with fallback k1 still decrypts k1 blobs (with cold cache).
+	krRotated, err := crypto.ParseKeyRing("k2:" + key2 + ",k1:" + key1)
+	if err != nil {
+		t.Fatalf("ParseKeyRing rotated failed: %v", err)
+	}
+	svcRotated := NewServiceWithConfig(eng, tr, ServiceConfig{
+		BlobCacheMB: 0, // disabled cache to force fresh decrypt
+		KeyRing:     krRotated,
+	})
+	_, rcRot, err := svcRotated.Download(ctx, "vault", "secrets/report.txt")
+	if err != nil {
+		t.Fatalf("rotated keyring Download failed: %v", err)
+	}
+	gotRot, _ := io.ReadAll(rcRot)
+	_ = rcRot.Close()
+	if !bytes.Equal(gotRot, plaintext) {
+		t.Fatalf("rotated keyring plaintext mismatch: %q", string(gotRot))
+	}
+}
+
+func TestUploadConcurrencyCapRespectsContext(t *testing.T) {
+	ctx := context.Background()
+	mockTr := transport.NewMockTransport(1)
+	topicID, _ := mockTr.CreateTopic(ctx, "#_storage")
+	tr := &countingTransport{
+		Transport:   mockTr,
+		uploadDelay: 80 * time.Millisecond,
+	}
+	eng := newMemEngine(topicID)
+	svc := NewServiceWithConfig(eng, tr, ServiceConfig{
+		BlobCacheMB:          0,
+		MaxUploadConcurrency: 1,
+	})
+	if _, err := svc.CreateBucket(ctx, "cap", false); err != nil {
+		t.Fatalf("CreateBucket failed: %v", err)
+	}
+
+	// Start 1 slow upload to occupy the single concurrency slot.
+	done1 := make(chan error, 1)
+	go func() {
+		_, err := svc.Upload(ctx, "cap", "one.txt", "text/plain", strings.NewReader("first"))
+		done1 <- err
+	}()
+	time.Sleep(15 * time.Millisecond)
+
+	// Second upload with short timeout should abort waiting on semaphore.
+	shortCtx, cancel := context.WithTimeout(ctx, 15*time.Millisecond)
+	defer cancel()
+	if _, err := svc.Upload(shortCtx, "cap", "two.txt", "text/plain", strings.NewReader("second")); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded while upload semaphore full, got %v", err)
+	}
+	if err := <-done1; err != nil {
+		t.Fatalf("first upload failed: %v", err)
+	}
+}
+
+func TestBlobCacheLRUEviction(t *testing.T) {
+	c := newBlobCache(10, 6)
+	ctx := context.Background()
+
+	load := func(val string) func(context.Context) ([]byte, error) {
+		return func(context.Context) ([]byte, error) {
+			return []byte(val), nil
+		}
+	}
+
+	// Insert k1 (5 bytes) and k2 (5 bytes) -> total 10 bytes, 2 entries.
+	if _, err := c.getOrLoad(ctx, blobCacheKey{sha256: "k1"}, load("11111")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.getOrLoad(ctx, blobCacheKey{sha256: "k2"}, load("22222")); err != nil {
+		t.Fatal(err)
+	}
+	// Touch k1 so k2 becomes least-recently-used.
+	if _, err := c.getOrLoad(ctx, blobCacheKey{sha256: "k1"}, load("SHOULD_NOT_RUN")); err != nil {
+		t.Fatal(err)
+	}
+	// Insert k3 (5 bytes) -> must evict k2 (keeping k1 and k3, 10 bytes total).
+	if _, err := c.getOrLoad(ctx, blobCacheKey{sha256: "k3"}, load("33333")); err != nil {
+		t.Fatal(err)
+	}
+
+	hits, misses, bytesUsed, entries := c.stats()
+	if hits != 1 || misses != 3 || bytesUsed != 10 || entries != 2 {
+		t.Fatalf("unexpected stats after eviction: hits=%d misses=%d bytes=%d entries=%d", hits, misses, bytesUsed, entries)
+	}
+	if _, ok := c.entries[blobCacheKey{sha256: "k2"}]; ok {
+		t.Fatal("expected k2 to be evicted as LRU")
+	}
+	if _, ok := c.entries[blobCacheKey{sha256: "k1"}]; !ok {
+		t.Fatal("expected k1 to remain in cache")
 	}
 }

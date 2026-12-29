@@ -45,9 +45,11 @@ const (
 // ExternalEvent is emitted by WatchExternal on the designated leader bot.
 type ExternalEvent struct {
 	Type    ExternalEventType
+	ChatID  int64
 	MsgID   int64
 	TopicID int64
 	Text    string
+	Caption string
 }
 
 // Transport is the storage abstraction hiding Telegram Bot API (or future MTProto)

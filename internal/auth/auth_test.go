@@ -16,6 +16,13 @@ func TestAuthenticateSources(t *testing.T) {
 		AnonKey:    "anon_public_456",
 	})
 
+	if a.AllowQueryAPIKey() {
+		t.Fatal("expected AllowQueryAPIKey to default to false")
+	}
+	if a.AllowAnonymousStudio() {
+		t.Fatal("expected AllowAnonymousStudio to default to false")
+	}
+
 	tests := []struct {
 		name     string
 		req      func() *http.Request
@@ -50,11 +57,11 @@ func TestAuthenticateSources(t *testing.T) {
 			wantRole: RoleAnon,
 		},
 		{
-			name: "query param apikey",
+			name: "query param apikey rejected by default",
 			req: func() *http.Request {
 				return httptest.NewRequest(http.MethodGet, "/realtime/v1/sse?table=users&apikey=srv_secret_123", nil)
 			},
-			wantRole: RoleService,
+			wantErr: types.ErrUnauthorized,
 		},
 		{
 			name: "missing key",
@@ -81,6 +88,15 @@ func TestAuthenticateSources(t *testing.T) {
 			},
 			wantErr: types.ErrUnauthorized,
 		},
+		{
+			name: "longer key with matching prefix",
+			req: func() *http.Request {
+				r := httptest.NewRequest(http.MethodGet, "/rest/v1/users", nil)
+				r.Header.Set("Authorization", "Bearer srv_secret_123_extra")
+				return r
+			},
+			wantErr: types.ErrUnauthorized,
+		},
 	}
 
 	for _, tc := range tests {
@@ -102,12 +118,74 @@ func TestAuthenticateSources(t *testing.T) {
 	}
 }
 
+func TestAllowQueryAPIKeyEnabled(t *testing.T) {
+	a := New(Config{
+		ServiceKey:           "srv_secret_123",
+		AnonKey:              "anon_public_456",
+		AllowAnonymousStudio: true,
+		AllowQueryAPIKey:     true,
+	})
+
+	if !a.AllowQueryAPIKey() {
+		t.Fatal("expected AllowQueryAPIKey to be true")
+	}
+	if !a.AllowAnonymousStudio() {
+		t.Fatal("expected AllowAnonymousStudio to be true")
+	}
+
+	r := httptest.NewRequest(http.MethodGet, "/realtime/v1/sse?table=users&apikey=srv_secret_123", nil)
+	role, err := a.Authenticate(r)
+	if err != nil {
+		t.Fatalf("unexpected error when AllowQueryAPIKey=true: %v", err)
+	}
+	if role != RoleService {
+		t.Fatalf("expected RoleService, got %q", role)
+	}
+
+	rAnon := httptest.NewRequest(http.MethodGet, "/realtime/v1/ws?table=posts&apikey=anon_public_456", nil)
+	role, err = a.Authenticate(rAnon)
+	if err != nil {
+		t.Fatalf("unexpected error for anon query key: %v", err)
+	}
+	if role != RoleAnon {
+		t.Fatalf("expected RoleAnon, got %q", role)
+	}
+
+	rBad := httptest.NewRequest(http.MethodGet, "/realtime/v1/ws?table=posts&apikey=wrong", nil)
+	if _, err := a.Authenticate(rBad); !errors.Is(err, types.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for bad query key, got %v", err)
+	}
+}
+
+func TestConstantTimeEqualSHA256(t *testing.T) {
+	if !constantTimeEqual("exact_secret_key", "exact_secret_key") {
+		t.Fatal("expected identical keys to match")
+	}
+	if constantTimeEqual("exact_secret_ke", "exact_secret_key") {
+		t.Fatal("expected shorter key to not match")
+	}
+	if constantTimeEqual("exact_secret_key!", "exact_secret_key") {
+		t.Fatal("expected longer key to not match")
+	}
+	if constantTimeEqual("", "exact_secret_key") || constantTimeEqual("exact_secret_key", "") || constantTimeEqual("", "") {
+		t.Fatal("expected empty keys to never match")
+	}
+}
+
 func TestEmptyConfigNeverAuthenticates(t *testing.T) {
 	a := New(Config{})
 	r := httptest.NewRequest(http.MethodGet, "/rest/v1/users", nil)
 	r.Header.Set("apikey", "")
 	if _, err := a.Authenticate(r); !errors.Is(err, types.ErrUnauthorized) {
 		t.Fatalf("expected ErrUnauthorized, got %v", err)
+	}
+
+	var nilAuth *Authenticator
+	if nilAuth.AllowAnonymousStudio() || nilAuth.AllowQueryAPIKey() {
+		t.Fatal("nil authenticator should return false for config flags")
+	}
+	if _, err := nilAuth.Authenticate(r); !errors.Is(err, types.ErrUnauthorized) {
+		t.Fatalf("expected ErrUnauthorized for nil authenticator, got %v", err)
 	}
 }
 

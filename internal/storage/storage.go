@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"tgdb/internal/crypto"
 	"tgdb/internal/transport"
 	"tgdb/internal/types"
 )
@@ -26,25 +27,73 @@ const (
 	BucketsTable = "_storage_buckets"
 	// ObjectsTable is the system table storing object metadata.
 	ObjectsTable = "_storage_objects"
+
+	defaultBlobCacheMB          = 64
+	defaultMaxCacheItemBytes    = 2 * 1024 * 1024 // 2 MiB
+	defaultMaxUploadConcurrency = 8
 )
 
 var validBucketNameRe = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
 
+// ServiceConfig configures caching, upload concurrency, and optional AES-256-GCM
+// encryption at rest for the object storage Service.
+type ServiceConfig struct {
+	BlobCacheMB          int             // RAM-only LRU blob cache cap in MB (default 64; 0 disables)
+	MaxCacheItemBytes    int             // single-item admission cap (default 2 MiB)
+	MaxUploadConcurrency int             // concurrent upload semaphore (default 8)
+	KeyRing              *crypto.KeyRing // optional AES-256-GCM blob encryption
+}
+
 // Service provides bucket and object storage backed by Telegram blobs and TGDB metadata tables.
 type Service struct {
-	eng types.Engine
-	tr  transport.Transport
+	eng       types.Engine
+	tr        transport.Transport
+	cfg       ServiceConfig
+	cache     *blobCache
+	uploadSem chan struct{}
 
 	initMu sync.Mutex
 	ready  bool
 }
 
-// NewService creates a new object storage Service.
+// NewService creates a new object storage Service with default settings
+// (64 MB RAM LRU blob cache, 2 MiB admission cap, 8 concurrent uploads).
 func NewService(eng types.Engine, tr transport.Transport) *Service {
-	return &Service{
-		eng: eng,
-		tr:  tr,
+	return NewServiceWithConfig(eng, tr, ServiceConfig{
+		BlobCacheMB:          defaultBlobCacheMB,
+		MaxCacheItemBytes:    defaultMaxCacheItemBytes,
+		MaxUploadConcurrency: defaultMaxUploadConcurrency,
+	})
+}
+
+// NewServiceWithConfig creates a new object storage Service with custom settings.
+// Set BlobCacheMB to 0 to disable the RAM LRU blob cache.
+func NewServiceWithConfig(eng types.Engine, tr transport.Transport, cfg ServiceConfig) *Service {
+	if cfg.MaxCacheItemBytes <= 0 {
+		cfg.MaxCacheItemBytes = defaultMaxCacheItemBytes
 	}
+	if cfg.MaxUploadConcurrency <= 0 {
+		cfg.MaxUploadConcurrency = defaultMaxUploadConcurrency
+	}
+	var cache *blobCache
+	if cfg.BlobCacheMB > 0 {
+		cache = newBlobCache(int64(cfg.BlobCacheMB)*1024*1024, cfg.MaxCacheItemBytes)
+	}
+	return &Service{
+		eng:       eng,
+		tr:        tr,
+		cfg:       cfg,
+		cache:     cache,
+		uploadSem: make(chan struct{}, cfg.MaxUploadConcurrency),
+	}
+}
+
+// CacheStats returns RAM blob cache hit/miss counters, bytes used, and entry count.
+func (s *Service) CacheStats() (hits, misses uint64, bytesUsed int64, entries int) {
+	if s == nil || s.cache == nil {
+		return 0, 0, 0, 0
+	}
+	return s.cache.stats()
 }
 
 func bucketsSchema() types.TableSchema {
@@ -72,6 +121,8 @@ func objectsSchema() types.TableSchema {
 			{Name: "content_type", Type: types.ColString, NotNull: true},
 			{Name: "size", Type: types.ColInt, NotNull: true},
 			{Name: "sha256", Type: types.ColString, NotNull: true},
+			{Name: "encrypted", Type: types.ColBool, Default: false},
+			{Name: "key_id", Type: types.ColString, Default: ""},
 			{Name: "ref_json", Type: types.ColString, NotNull: true},
 			{Name: "created_at", Type: types.ColInt, NotNull: true},
 			{Name: "updated_at", Type: types.ColInt, NotNull: true},
@@ -95,12 +146,25 @@ func (s *Service) ensureTables(ctx context.Context) error {
 		}
 	}
 
-	if _, err := s.eng.GetTable(ObjectsTable); err != nil {
+	if tbl, err := s.eng.GetTable(ObjectsTable); err != nil {
 		if !errors.Is(err, types.ErrTableNotFound) {
 			return err
 		}
 		if _, err := s.eng.CreateTable(ctx, objectsSchema()); err != nil && !errors.Is(err, types.ErrTableExists) {
 			return fmt.Errorf("create %s: %w", ObjectsTable, err)
+		}
+	} else {
+		var addCols []types.ColumnDef
+		if tbl.ColumnByName("encrypted") == nil {
+			addCols = append(addCols, types.ColumnDef{Name: "encrypted", Type: types.ColBool, Default: false})
+		}
+		if tbl.ColumnByName("key_id") == nil {
+			addCols = append(addCols, types.ColumnDef{Name: "key_id", Type: types.ColString, Default: ""})
+		}
+		if len(addCols) > 0 {
+			if _, err := s.eng.AlterTable(ctx, ObjectsTable, types.SchemaPatch{AddColumns: addCols}); err != nil {
+				return fmt.Errorf("migrate %s: %w", ObjectsTable, err)
+			}
 		}
 	}
 
@@ -115,9 +179,16 @@ func validateBucketName(name string) error {
 	return nil
 }
 
+const maxObjectPathBytes = 1024
+
 func cleanObjectPath(objPath string) (string, error) {
-	if strings.ContainsRune(objPath, '\\') || strings.ContainsRune(objPath, 0) {
-		return "", fmt.Errorf("%w: invalid object path %q", types.ErrValidation, objPath)
+	if len(objPath) > maxObjectPathBytes {
+		return "", fmt.Errorf("%w: object path exceeds maximum length of %d bytes", types.ErrValidation, maxObjectPathBytes)
+	}
+	for _, r := range objPath {
+		if r == '\\' || r < 0x20 || r == 0x7f {
+			return "", fmt.Errorf("%w: invalid object path %q", types.ErrValidation, objPath)
+		}
 	}
 	trimmed := strings.TrimPrefix(strings.TrimSpace(objPath), "/")
 	if trimmed == "" {
@@ -133,6 +204,10 @@ func cleanObjectPath(objPath string) (string, error) {
 		return "", fmt.Errorf("%w: invalid object path %q", types.ErrValidation, objPath)
 	}
 	return cleaned, nil
+}
+
+func blobAAD(bucket, cleanPath string) []byte {
+	return []byte("blob_v1|" + bucket + "|" + cleanPath)
 }
 
 // CreateBucket creates a new storage bucket.
@@ -234,8 +309,31 @@ func (s *Service) DeleteBucket(ctx context.Context, name string) error {
 	return err
 }
 
+// HeadObject performs a fast metadata-only lookup from _storage_objects without
+// hitting Telegram (enabling early ETag / 304 Not Modified responses).
+func (s *Service) HeadObject(ctx context.Context, bucket, objPath string) (*types.StorageObject, error) {
+	if err := validateBucketName(bucket); err != nil {
+		return nil, err
+	}
+	cleanPath, err := cleanObjectPath(objPath)
+	if err != nil {
+		return nil, err
+	}
+	if err := s.ensureTables(ctx); err != nil {
+		return nil, err
+	}
+	return s.getObject(ctx, bucket+"/"+cleanPath)
+}
+
 // Upload stores or overwrites an object in bucket at objPath.
 func (s *Service) Upload(ctx context.Context, bucket, objPath, contentType string, r io.Reader) (*types.StorageObject, error) {
+	select {
+	case s.uploadSem <- struct{}{}:
+		defer func() { <-s.uploadSem }()
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+
 	if _, err := s.GetBucket(ctx, bucket); err != nil {
 		return nil, err
 	}
@@ -274,6 +372,7 @@ func (s *Service) Upload(ctx context.Context, bucket, objPath, contentType strin
 	id := bucket + "/" + cleanPath
 	sum := hex.EncodeToString(hasher.Sum(nil))
 	now := time.Now().UnixMilli()
+	plaintextSize := int64(len(data))
 
 	// Check for existing object to support overwrite + cleanup of old blob.
 	existing, lookupErr := s.getObject(ctx, id)
@@ -281,8 +380,24 @@ func (s *Service) Upload(ctx context.Context, bucket, objPath, contentType strin
 		return nil, lookupErr
 	}
 
+	uploadBytes := data
+	encrypted := false
+	keyID := ""
+	if s.cfg.KeyRing.Enabled() {
+		kid, encBytes, err := s.cfg.KeyRing.Encrypt("blob", blobAAD(bucket, cleanPath), data)
+		if err != nil {
+			return nil, fmt.Errorf("encrypt blob: %w", err)
+		}
+		if len(encBytes) > maxBytes {
+			return nil, fmt.Errorf("%w: encrypted object size exceeds %d bytes", types.ErrPayloadTooLarge, maxBytes)
+		}
+		uploadBytes = encBytes
+		encrypted = true
+		keyID = kid
+	}
+
 	caption := fmt.Sprintf("tgdb_blob:%s:%s", id, sum[:12])
-	newRef, err := s.tr.UploadBlob(ctx, s.eng.StorageTopicID(), path.Base(cleanPath), bytes.NewReader(data), caption)
+	newRef, err := s.tr.UploadBlob(ctx, s.eng.StorageTopicID(), path.Base(cleanPath), bytes.NewReader(uploadBytes), caption)
 	if err != nil {
 		return nil, err
 	}
@@ -298,8 +413,10 @@ func (s *Service) Upload(ctx context.Context, bucket, objPath, contentType strin
 		createdAt = existing.CreatedAt
 		patch := map[string]any{
 			"content_type": ct,
-			"size":         int64(len(data)),
+			"size":         plaintextSize,
 			"sha256":       sum,
+			"encrypted":    encrypted,
+			"key_id":       keyID,
 			"ref_json":     string(refBytes),
 			"updated_at":   now,
 		}
@@ -320,8 +437,10 @@ func (s *Service) Upload(ctx context.Context, bucket, objPath, contentType strin
 			"bucket":       bucket,
 			"path":         cleanPath,
 			"content_type": ct,
-			"size":         int64(len(data)),
+			"size":         plaintextSize,
 			"sha256":       sum,
+			"encrypted":    encrypted,
+			"key_id":       keyID,
 			"ref_json":     string(refBytes),
 			"created_at":   createdAt,
 			"updated_at":   now,
@@ -339,8 +458,10 @@ func (s *Service) Upload(ctx context.Context, bucket, objPath, contentType strin
 		Bucket:      bucket,
 		Path:        cleanPath,
 		ContentType: ct,
-		Size:        int64(len(data)),
+		Size:        plaintextSize,
 		SHA256:      sum,
+		Encrypted:   encrypted,
+		KeyID:       keyID,
 		Ref:         newRef,
 		CreatedAt:   createdAt,
 		UpdatedAt:   now,
@@ -348,26 +469,66 @@ func (s *Service) Upload(ctx context.Context, bucket, objPath, contentType strin
 }
 
 // Download looks up object metadata and returns a ReadCloser streaming its content.
+// When the RAM LRU cache is enabled, immutable (sha256, key_id) entries up to
+// MaxCacheItemBytes are cached in memory and cold misses are singleflight-deduplicated.
 func (s *Service) Download(ctx context.Context, bucket, objPath string) (*types.StorageObject, io.ReadCloser, error) {
-	if err := validateBucketName(bucket); err != nil {
-		return nil, nil, err
-	}
-	cleanPath, err := cleanObjectPath(objPath)
+	obj, err := s.HeadObject(ctx, bucket, objPath)
 	if err != nil {
 		return nil, nil, err
 	}
-	if err := s.ensureTables(ctx); err != nil {
-		return nil, nil, err
+
+	fetchAndDecrypt := func(loadCtx context.Context) ([]byte, error) {
+		rc, err := s.tr.DownloadBlob(loadCtx, obj.Ref)
+		if err != nil {
+			return nil, err
+		}
+		raw, err := io.ReadAll(rc)
+		_ = rc.Close()
+		if err != nil {
+			return nil, err
+		}
+		if obj.Encrypted {
+			pt, err := s.cfg.KeyRing.Decrypt("blob", obj.KeyID, blobAAD(obj.Bucket, obj.Path), raw)
+			if err != nil {
+				return nil, fmt.Errorf("decrypt blob: %w", err)
+			}
+			raw = pt
+		}
+		return raw, nil
 	}
-	obj, err := s.getObject(ctx, bucket+"/"+cleanPath)
+
+	// Cache disabled: stream directly when unencrypted, or decrypt in memory when encrypted.
+	if s.cache == nil {
+		if !obj.Encrypted {
+			rc, err := s.tr.DownloadBlob(ctx, obj.Ref)
+			if err != nil {
+				return nil, nil, err
+			}
+			return obj, rc, nil
+		}
+		pt, err := fetchAndDecrypt(ctx)
+		if err != nil {
+			return nil, nil, err
+		}
+		return obj, io.NopCloser(bytes.NewReader(pt)), nil
+	}
+
+	// Admission bypass for oversized unencrypted blobs: stream directly to avoid RAM spikes.
+	if !obj.Encrypted && obj.Size > int64(s.cfg.MaxCacheItemBytes) {
+		s.cache.recordMiss()
+		rc, err := s.tr.DownloadBlob(ctx, obj.Ref)
+		if err != nil {
+			return nil, nil, err
+		}
+		return obj, rc, nil
+	}
+
+	key := blobCacheKey{sha256: obj.SHA256, keyID: obj.KeyID}
+	data, err := s.cache.getOrLoad(ctx, key, fetchAndDecrypt)
 	if err != nil {
 		return nil, nil, err
 	}
-	rc, err := s.tr.DownloadBlob(ctx, obj.Ref)
-	if err != nil {
-		return nil, nil, err
-	}
-	return obj, rc, nil
+	return obj, io.NopCloser(bytes.NewReader(data)), nil
 }
 
 // ListObjects lists all objects in bucket matching an optional path prefix.
@@ -457,6 +618,14 @@ func rowToObject(r types.RowRecord) types.StorageObject {
 	if raw := r.Cols["ref_json"].Str; raw != "" {
 		_ = json.Unmarshal([]byte(raw), &ref)
 	}
+	var encrypted bool
+	if v, ok := r.Cols["encrypted"]; ok && v.Kind == types.ValBool {
+		encrypted = v.Bool
+	}
+	var keyID string
+	if v, ok := r.Cols["key_id"]; ok && v.Kind == types.ValString {
+		keyID = v.Str
+	}
 	return types.StorageObject{
 		ID:          r.Cols["id"].Str,
 		Bucket:      r.Cols["bucket"].Str,
@@ -464,6 +633,8 @@ func rowToObject(r types.RowRecord) types.StorageObject {
 		ContentType: r.Cols["content_type"].Str,
 		Size:        r.Cols["size"].Int,
 		SHA256:      r.Cols["sha256"].Str,
+		Encrypted:   encrypted,
+		KeyID:       keyID,
 		Ref:         ref,
 		CreatedAt:   r.Cols["created_at"].Int,
 		UpdatedAt:   r.Cols["updated_at"].Int,

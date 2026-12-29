@@ -1,6 +1,7 @@
 package engine
 
 import (
+	"context"
 	"fmt"
 	"sort"
 	"strings"
@@ -11,22 +12,49 @@ import (
 )
 
 // ExecuteQuery executes a lock-free SELECT query against an immutable DBSnapshot
-// using a single-index rule-based planner (PK exact -> secondary index eq/in/range -> full scan).
-func ExecuteQuery(snap *DBSnapshot, q types.QueryPlan) (types.QueryResult, error) {
+// using a single-index rule-based planner with B-Tree reverse iteration early-stop
+// for ORDER BY ... LIMIT queries and periodic ctx cancellation checks.
+func ExecuteQuery(ctx context.Context, snap *DBSnapshot, q types.QueryPlan) (types.QueryResult, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return types.QueryResult{}, err
+	}
+
 	tbl, ok := snap.Tables[q.Table]
 	if !ok {
 		return types.QueryResult{}, fmt.Errorf("%w: %q", types.ErrTableNotFound, q.Table)
 	}
 
 	now := time.Now().UTC()
-	candidates, indexUsed := selectCandidates(tbl, q.Filters)
 
-	matched := make([]types.RowRecord, 0, len(candidates))
-	for _, rec := range candidates {
+	// Fast path: single-column ORDER BY on PK or indexed column with LIMIT (and either !Count
+	// or unfiltered Count where O(1) CommittedRowCount() gives the exact total!) walks the CoW
+	// B-Tree directly in ascending/descending order and stops after offset+limit!
+	if (!q.Count || len(q.Filters) == 0) && q.Limit > 0 && len(q.OrderBy) == 1 && !hasSelectiveEqualityIndex(tbl, q.Filters) {
+		if res, handled, err := tryOrderedIndexEarlyStop(ctx, tbl, q, now); err != nil {
+			return types.QueryResult{}, err
+		} else if handled {
+			return res, nil
+		}
+	}
+
+	candidates, indexUsed, err := selectCandidates(ctx, tbl, q.Filters)
+	if err != nil {
+		return types.QueryResult{}, err
+	}
+
+	matched := make([]types.RowRecord, 0, min(len(candidates), 256))
+	for i, rec := range candidates {
+		if i&511 == 511 {
+			if err := ctx.Err(); err != nil {
+				return types.QueryResult{}, err
+			}
+		}
 		if rec.State != types.RowCommitted {
 			continue
 		}
-		// Lazy schema projection if row was written under an older schema version.
 		if rec.SchemaVer < tbl.Schema.Version {
 			rec.Cols = schema.ProjectRowLazily(tbl.Schema, rec.Cols, now)
 		}
@@ -35,9 +63,11 @@ func ExecuteQuery(snap *DBSnapshot, q types.QueryPlan) (types.QueryResult, error
 		}
 	}
 
-	totalCount := len(matched)
+	totalCount := -1
+	if q.Count {
+		totalCount = len(matched)
+	}
 
-	// Sort results if ORDER BY specified.
 	if len(q.OrderBy) > 0 {
 		sort.SliceStable(matched, func(i, j int) bool {
 			for _, ord := range q.OrderBy {
@@ -57,11 +87,10 @@ func ExecuteQuery(snap *DBSnapshot, q types.QueryPlan) (types.QueryResult, error
 					return cmp < 0
 				}
 			}
-			return matched[i].ID < matched[j].ID
+			return rowRecordLess(matched[i], matched[j])
 		})
 	}
 
-	// Apply OFFSET and LIMIT.
 	start := q.Offset
 	if start < 0 {
 		start = 0
@@ -82,17 +111,133 @@ func ExecuteQuery(snap *DBSnapshot, q types.QueryPlan) (types.QueryResult, error
 	}, nil
 }
 
-func selectCandidates(tbl *TableSnapshot, filters []types.FilterCondition) ([]types.RowRecord, string) {
+func hasSelectiveEqualityIndex(tbl *TableSnapshot, filters []types.FilterCondition) bool {
+	pkCol := tbl.Schema.PrimaryKeyColumn()
+	for _, f := range filters {
+		if f.Op != types.OpEq && f.Op != types.OpIn {
+			continue
+		}
+		if pkCol != nil && f.Column == pkCol.Name {
+			return true
+		}
+		if _, ok := tbl.Indexes[f.Column]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+// tryOrderedIndexEarlyStop walks PK or secondary index B-Tree in forward/reverse order,
+// stopping immediately after collecting q.Offset + q.Limit matching rows (O(log N + K)).
+func tryOrderedIndexEarlyStop(ctx context.Context, tbl *TableSnapshot, q types.QueryPlan, now time.Time) (types.QueryResult, bool, error) {
+	ord := q.OrderBy[0]
+	offset := max(0, q.Offset)
+	need := offset + q.Limit
+
+	pkCol := tbl.Schema.PrimaryKeyColumn()
+	if pkCol != nil && ord.Column == pkCol.Name {
+		var rows []types.RowRecord
+		var scanErr error
+		seen := 0
+		visit := func(rec types.RowRecord) bool {
+			seen++
+			if seen&511 == 0 {
+				if err := ctx.Err(); err != nil {
+					scanErr = err
+					return false
+				}
+			}
+			if rec.State != types.RowCommitted {
+				return true
+			}
+			if rec.SchemaVer < tbl.Schema.Version {
+				rec.Cols = schema.ProjectRowLazily(tbl.Schema, rec.Cols, now)
+			}
+			if !matchesAllFilters(rec, q.Filters) {
+				return true
+			}
+			rows = append(rows, rec)
+			return len(rows) < need
+		}
+		if ord.Desc {
+			tbl.Rows.Reverse(visit)
+		} else {
+			tbl.Rows.Scan(visit)
+		}
+		if scanErr != nil {
+			return types.QueryResult{}, true, scanErr
+		}
+		if offset >= len(rows) {
+			rows = nil
+		} else {
+			rows = rows[offset:]
+		}
+		total := -1
+		if q.Count && len(q.Filters) == 0 {
+			total = tbl.CommittedRowCount()
+		}
+		return types.QueryResult{Rows: rows, TotalCount: total, IndexUsed: "pk_order:" + pkCol.Name}, true, nil
+	}
+
+	idx, ok := tbl.Indexes[ord.Column]
+	if !ok {
+		return types.QueryResult{}, false, nil
+	}
+	var rows []types.RowRecord
+	var scanErr error
+	seen := 0
+	visitIdx := func(item IndexKey) bool {
+		seen++
+		if seen&511 == 0 {
+			if err := ctx.Err(); err != nil {
+				scanErr = err
+				return false
+			}
+		}
+		rec, exists := tbl.GetRow(item.PK)
+		if !exists || rec.State != types.RowCommitted {
+			return true
+		}
+		if rec.SchemaVer < tbl.Schema.Version {
+			rec.Cols = schema.ProjectRowLazily(tbl.Schema, rec.Cols, now)
+		}
+		if !matchesAllFilters(rec, q.Filters) {
+			return true
+		}
+		rows = append(rows, rec)
+		return len(rows) < need
+	}
+	if ord.Desc {
+		idx.Reverse(visitIdx)
+	} else {
+		idx.Scan(visitIdx)
+	}
+	if scanErr != nil {
+		return types.QueryResult{}, true, scanErr
+	}
+	if offset >= len(rows) {
+		rows = nil
+	} else {
+		rows = rows[offset:]
+	}
+	total := -1
+	if q.Count && len(q.Filters) == 0 {
+		total = tbl.CommittedRowCount()
+	}
+	return types.QueryResult{Rows: rows, TotalCount: total, IndexUsed: "idx_order:" + ord.Column}, true, nil
+}
+
+func selectCandidates(ctx context.Context, tbl *TableSnapshot, filters []types.FilterCondition) ([]types.RowRecord, string, error) {
 	pkCol := tbl.Schema.PrimaryKeyColumn()
 
 	// 1. Exact PK equality or IN lookup.
 	if pkCol != nil {
 		for _, f := range filters {
 			if f.Column == pkCol.Name && f.Op == types.OpEq {
-				if rec, ok := tbl.Rows.Get(types.RowRecord{ID: f.Value.FormatPKString()}); ok {
-					return []types.RowRecord{rec}, "pk:" + pkCol.Name
+				if rec, ok := tbl.Rows.Get(makePKKeyFromValue(f.Value)); ok {
+					return []types.RowRecord{rec}, "pk:" + pkCol.Name, nil
 				}
-				return nil, "pk:" + pkCol.Name
+				return nil, "pk:" + pkCol.Name, nil
 			}
 			if f.Column == pkCol.Name && f.Op == types.OpIn {
 				out := make([]types.RowRecord, 0, len(f.Values))
@@ -103,11 +248,11 @@ func selectCandidates(tbl *TableSnapshot, filters []types.FilterCondition) ([]ty
 						continue
 					}
 					seen[k] = true
-					if rec, ok := tbl.Rows.Get(types.RowRecord{ID: k}); ok {
+					if rec, ok := tbl.Rows.Get(makePKKeyFromValue(v)); ok {
 						out = append(out, rec)
 					}
 				}
-				return out, "pk:" + pkCol.Name
+				return out, "pk:" + pkCol.Name, nil
 			}
 		}
 	}
@@ -120,35 +265,35 @@ func selectCandidates(tbl *TableSnapshot, filters []types.FilterCondition) ([]ty
 		}
 		if f.Op == types.OpEq {
 			var out []types.RowRecord
-			idx.Ascend(IndexKey{Val: f.Value, PK: ""}, func(item IndexKey) bool {
+			idx.Ascend(IndexKey{Val: f.Value}, func(item IndexKey) bool {
 				if types.CompareValue(item.Val, f.Value) != 0 {
 					return false
 				}
-				if rec, ok := tbl.Rows.Get(types.RowRecord{ID: item.PK}); ok {
+				if rec, ok := tbl.GetRow(item.PK); ok {
 					out = append(out, rec)
 				}
 				return true
 			})
-			return out, "idx:" + f.Column
+			return out, "idx:" + f.Column, nil
 		}
 		if f.Op == types.OpIn {
 			var out []types.RowRecord
 			seen := make(map[string]bool)
 			for _, v := range f.Values {
-				idx.Ascend(IndexKey{Val: v, PK: ""}, func(item IndexKey) bool {
+				idx.Ascend(IndexKey{Val: v}, func(item IndexKey) bool {
 					if types.CompareValue(item.Val, v) != 0 {
 						return false
 					}
 					if !seen[item.PK] {
 						seen[item.PK] = true
-						if rec, ok := tbl.Rows.Get(types.RowRecord{ID: item.PK}); ok {
+						if rec, ok := tbl.GetRow(item.PK); ok {
 							out = append(out, rec)
 						}
 					}
 					return true
 				})
 			}
-			return out, "idx:" + f.Column
+			return out, "idx:" + f.Column, nil
 		}
 	}
 
@@ -161,20 +306,41 @@ func selectCandidates(tbl *TableSnapshot, filters []types.FilterCondition) ([]ty
 		switch f.Op {
 		case types.OpGt, types.OpGte:
 			var out []types.RowRecord
-			idx.Ascend(IndexKey{Val: f.Value, PK: ""}, func(item IndexKey) bool {
+			var scanErr error
+			n := 0
+			idx.Ascend(IndexKey{Val: f.Value}, func(item IndexKey) bool {
+				n++
+				if n&511 == 0 {
+					if err := ctx.Err(); err != nil {
+						scanErr = err
+						return false
+					}
+				}
 				cmp := types.CompareValue(item.Val, f.Value)
 				if f.Op == types.OpGt && cmp <= 0 {
 					return true
 				}
-				if rec, ok := tbl.Rows.Get(types.RowRecord{ID: item.PK}); ok {
+				if rec, ok := tbl.GetRow(item.PK); ok {
 					out = append(out, rec)
 				}
 				return true
 			})
-			return out, "idx_range:" + f.Column
+			if scanErr != nil {
+				return nil, "", scanErr
+			}
+			return out, "idx_range:" + f.Column, nil
 		case types.OpLt, types.OpLte:
 			var out []types.RowRecord
+			var scanErr error
+			n := 0
 			idx.Scan(func(item IndexKey) bool {
+				n++
+				if n&511 == 0 {
+					if err := ctx.Err(); err != nil {
+						scanErr = err
+						return false
+					}
+				}
 				cmp := types.CompareValue(item.Val, f.Value)
 				if f.Op == types.OpLt && cmp >= 0 {
 					return false
@@ -182,22 +348,37 @@ func selectCandidates(tbl *TableSnapshot, filters []types.FilterCondition) ([]ty
 				if f.Op == types.OpLte && cmp > 0 {
 					return false
 				}
-				if rec, ok := tbl.Rows.Get(types.RowRecord{ID: item.PK}); ok {
+				if rec, ok := tbl.GetRow(item.PK); ok {
 					out = append(out, rec)
 				}
 				return true
 			})
-			return out, "idx_range:" + f.Column
+			if scanErr != nil {
+				return nil, "", scanErr
+			}
+			return out, "idx_range:" + f.Column, nil
 		}
 	}
 
-	// 4. Full table scan.
+	// 4. Full table scan with periodic cancellation check.
 	out := make([]types.RowRecord, 0, tbl.Rows.Len())
+	var scanErr error
+	n := 0
 	tbl.Rows.Scan(func(rec types.RowRecord) bool {
+		n++
+		if n&511 == 0 {
+			if err := ctx.Err(); err != nil {
+				scanErr = err
+				return false
+			}
+		}
 		out = append(out, rec)
 		return true
 	})
-	return out, "seq_scan"
+	if scanErr != nil {
+		return nil, "", scanErr
+	}
+	return out, "seq_scan", nil
 }
 
 func matchesAllFilters(rec types.RowRecord, filters []types.FilterCondition) bool {
@@ -275,8 +456,7 @@ func evalFilter(val types.Value, f types.FilterCondition) bool {
 	}
 }
 
-// matchLike matches SQL LIKE patterns (% = any sequence, _ = any single rune).
-// Also supports * as an alias for % (PostgREST convention).
+// matchLike matches SQL LIKE patterns (% or * = any sequence, _ = any single rune).
 func matchLike(s, pattern string, caseInsensitive bool) bool {
 	if caseInsensitive {
 		s = strings.ToLower(s)

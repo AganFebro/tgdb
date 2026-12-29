@@ -16,15 +16,17 @@ type Engine interface {
 	GetTable(name string) (*TableSchema, error)
 	ListTables() []*TableSchema
 
-	// DML & Query
+	// DML, Query & Atomic Transactions
 	Query(ctx context.Context, q QueryPlan) (QueryResult, error)
 	Insert(ctx context.Context, table string, rows []map[string]any, opts WriteOpts) ([]RowRecord, error)
 	Update(ctx context.Context, table string, filters []FilterCondition, patch map[string]any, opts WriteOpts) ([]RowRecord, error)
 	Delete(ctx context.Context, table string, filters []FilterCondition, opts WriteOpts) ([]RowRecord, error)
+	Tx(ctx context.Context, req TxRequest) (TxResult, error)
 
 	// Realtime & Ops
 	Subscribe(table string) (<-chan ChangeEvent, func())
 	CheckpointNow(ctx context.Context) error
+	Rekey(ctx context.Context) error
 	Stats() EngineStats
 	StorageTopicID() int64
 }

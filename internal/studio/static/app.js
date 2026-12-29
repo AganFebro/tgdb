@@ -249,7 +249,6 @@
     const tbl = state.activeTable;
     if (!tbl) return;
     const params = new URLSearchParams();
-    params.set("count", "exact");
     state.limit = Math.max(1, parseInt($("limit-input").value, 10) || 50);
     params.set("limit", String(state.limit));
     params.set("offset", String(state.page * state.limit));
@@ -271,7 +270,9 @@
     }
 
     try {
-      const { res, data } = await apiFetch(`/rest/v1/${encodeURIComponent(tbl.name)}?${params.toString()}`);
+      const { res, data } = await apiFetch(`/rest/v1/${encodeURIComponent(tbl.name)}?${params.toString()}`, {
+        headers: { Prefer: "count=exact" },
+      });
       state.rows = Array.isArray(data) ? data : [];
       state.totalRows = parseInt(res.headers.get("X-Total-Count") || String(state.rows.length), 10);
       renderDataGrid();
@@ -920,27 +921,39 @@
     const tables = s.tables || [];
     const healthyBots = bots.filter((b) => b.healthy).length;
 
-    $("stats-pill").textContent = `${tables.length} tables · ${healthyBots}/${bots.length} bots · ckpt #${s.checkpoint_seq || 0}`;
+    $("stats-pill").textContent = `${tables.length} tables · ${healthyBots}/${bots.length} bots · ckpt #${s.checkpoint_seq || 0}${s.fenced ? " · FENCED" : ""}`;
     $("engine-updated-at").textContent = "Updated " + new Date().toLocaleTimeString();
+
+    const fencedBadge = $("fenced-badge");
+    if (fencedBadge) {
+      fencedBadge.classList.toggle("hidden", !s.fenced);
+    }
 
     const lastCkpt = s.last_checkpoint && !String(s.last_checkpoint).startsWith("0001")
       ? new Date(s.last_checkpoint).toLocaleTimeString()
       : "never";
 
+    const encLabel = s.encryption_enabled
+      ? `AES-256-GCM${s.primary_key_id ? ` (${s.primary_key_id})` : ""}`
+      : "Off";
+
     const kpis = [
       ["Transport", s.transport_name || "—"],
+      ["Encryption", encLabel],
+      ["Status", s.fenced ? "FENCED" : "Active"],
       ["Epoch", s.epoch ?? 0],
       ["Checkpoint Seq", s.checkpoint_seq ?? 0],
       ["Last Checkpoint", lastCkpt],
       ["Safe Scan From", s.safe_scan_from ?? 0],
       ["Pending Outbox", s.pending_outbox ?? 0],
+      ["Outbox Bytes", formatBytes(s.pending_outbox_bytes || 0)],
       ["Pending Deletes", s.pending_deletes ?? 0],
       ["Max Blob", formatBytes(s.max_blob_bytes || 0)],
     ];
     $("kpi-grid").innerHTML = kpis.map(([k, v]) => `
       <div class="kpi-card">
         <div class="kpi-label">${escapeHTML(k)}</div>
-        <div class="kpi-value">${escapeHTML(String(v))}</div>
+        <div class="kpi-value">${k === "Status" && s.fenced ? '<span class="badge badge-danger">FENCED</span>' : escapeHTML(String(v))}</div>
       </div>
     `).join("");
 

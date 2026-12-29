@@ -168,6 +168,26 @@ func (c *TGDBClient) Delete(ctx context.Context, table string, filters url.Value
 	return rows, nil
 }
 
+type TxOpResult struct {
+	Op    string           `json:"op"`
+	Table string           `json:"table"`
+	Rows  []map[string]any `json:"rows"`
+}
+
+type TxResult struct {
+	TxID    string       `json:"tx_id"`
+	Results []TxOpResult `json:"results"`
+}
+
+// Tx executes an atomic multi-table transaction via POST /rest/v1/tx.
+func (c *TGDBClient) Tx(ctx context.Context, ops []map[string]any) (*TxResult, error) {
+	var res TxResult
+	if err := c.doJSON(ctx, http.MethodPost, "/rest/v1/tx", map[string]any{"ops": ops}, &res); err != nil {
+		return nil, err
+	}
+	return &res, nil
+}
+
 func (c *TGDBClient) UploadObject(ctx context.Context, bucket, objPath, contentType string, data []byte) error {
 	cleanPath := strings.TrimLeft(objPath, "/")
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.BaseURL+"/storage/v1/object/"+url.PathEscape(bucket)+"/"+cleanPath, bytes.NewReader(data))

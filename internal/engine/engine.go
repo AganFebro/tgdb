@@ -10,6 +10,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"tgdb/internal/crypto"
 	"tgdb/internal/schema"
 	"tgdb/internal/transport"
 	"tgdb/internal/types"
@@ -19,9 +20,13 @@ import (
 type Config struct {
 	CheckpointInterval     time.Duration
 	CheckpointOpsThreshold int
+	CheckpointCooldown     time.Duration
 	AsyncFlushInterval     time.Duration
 	DeleteBatchInterval    time.Duration
+	MaxOutboxItems         int
+	MaxOutboxBytes         int
 	CheckpointMsgID        int64 // optional explicit manifest message ID recovery override
+	KeyRing                *crypto.KeyRing
 	Logger                 *slog.Logger
 }
 
@@ -32,11 +37,20 @@ func (c Config) withDefaults() Config {
 	if c.CheckpointOpsThreshold <= 0 {
 		c.CheckpointOpsThreshold = 40
 	}
+	if c.CheckpointCooldown <= 0 {
+		c.CheckpointCooldown = 5 * time.Second
+	}
 	if c.AsyncFlushInterval <= 0 {
 		c.AsyncFlushInterval = 250 * time.Millisecond
 	}
 	if c.DeleteBatchInterval <= 0 {
 		c.DeleteBatchInterval = 1 * time.Second
+	}
+	if c.MaxOutboxItems <= 0 {
+		c.MaxOutboxItems = 2000
+	}
+	if c.MaxOutboxBytes <= 0 {
+		c.MaxOutboxBytes = 16 * 1024 * 1024
 	}
 	if c.Logger == nil {
 		c.Logger = slog.Default()
@@ -56,11 +70,135 @@ type outboxKey struct {
 	id    string
 }
 
+type uniqueKey struct {
+	table string
+	col   string
+	val   string // canonical typed string key "kind:formatted"
+}
+
+type fkRefKey struct {
+	table string // parent table name
+	col   string // referenced parent column name
+	val   string // canonical typed string key "kind:formatted"
+}
+
+func canonicalValueKey(v types.Value) string {
+	return fmt.Sprintf("%d:%s", v.Kind, v.FormatPKString())
+}
+
+func makeUniqueKeys(s *types.TableSchema, cols map[string]types.Value) []uniqueKey {
+	var keys []uniqueKey
+	for _, col := range s.Columns {
+		if !col.Unique || col.PrimaryKey {
+			continue
+		}
+		v, ok := cols[col.Name]
+		if !ok || v.IsNull() {
+			continue
+		}
+		keys = append(keys, uniqueKey{
+			table: s.Name,
+			col:   col.Name,
+			val:   canonicalValueKey(v),
+		})
+	}
+	return keys
+}
+
+func collectChildFKRefs(s *types.TableSchema, cols map[string]types.Value) []fkRefKey {
+	var keys []fkRefKey
+	for _, col := range s.Columns {
+		if col.References == "" {
+			continue
+		}
+		v, ok := cols[col.Name]
+		if !ok || v.IsNull() {
+			continue
+		}
+		parts := strings.Split(col.References, ".")
+		if len(parts) != 2 {
+			continue
+		}
+		keys = append(keys, fkRefKey{
+			table: parts[0],
+			col:   parts[1],
+			val:   canonicalValueKey(v),
+		})
+	}
+	return keys
+}
+
+func collectParentDeleteFKKeys(snap *DBSnapshot, parentTable string, row types.RowRecord) []fkRefKey {
+	seen := make(map[fkRefKey]struct{})
+	var keys []fkRefKey
+	for _, tbl := range snap.Tables {
+		for _, col := range tbl.Schema.Columns {
+			if col.References == "" {
+				continue
+			}
+			parts := strings.Split(col.References, ".")
+			if len(parts) != 2 || parts[0] != parentTable {
+				continue
+			}
+			parentVal, ok := row.Cols[parts[1]]
+			if !ok || parentVal.IsNull() {
+				continue
+			}
+			fk := fkRefKey{
+				table: parentTable,
+				col:   parts[1],
+				val:   canonicalValueKey(parentVal),
+			}
+			if _, dup := seen[fk]; !dup {
+				seen[fk] = struct{}{}
+				keys = append(keys, fk)
+			}
+		}
+	}
+	return keys
+}
+
+func collectParentChangedFKKeys(snap *DBSnapshot, parentTable string, oldRow, newRow types.RowRecord) []fkRefKey {
+	seen := make(map[fkRefKey]struct{})
+	var keys []fkRefKey
+	for _, tbl := range snap.Tables {
+		for _, col := range tbl.Schema.Columns {
+			if col.References == "" {
+				continue
+			}
+			parts := strings.Split(col.References, ".")
+			if len(parts) != 2 || parts[0] != parentTable {
+				continue
+			}
+			refCol := parts[1]
+			oldVal, ok := oldRow.Cols[refCol]
+			if !ok || oldVal.IsNull() {
+				continue
+			}
+			newVal, hasNew := newRow.Cols[refCol]
+			if hasNew && !newVal.IsNull() && types.CompareValue(oldVal, newVal) == 0 {
+				continue
+			}
+			fk := fkRefKey{
+				table: parentTable,
+				col:   refCol,
+				val:   canonicalValueKey(oldVal),
+			}
+			if _, dup := seen[fk]; !dup {
+				seen[fk] = struct{}{}
+				keys = append(keys, fk)
+			}
+		}
+	}
+	return keys
+}
+
 type outboxItem struct {
-	kind   outboxOpKind
-	table  string
-	rec    types.RowRecord
-	oldRef types.RowRef
+	kind    outboxOpKind
+	table   string
+	rec     types.RowRecord
+	oldRef  types.RowRef
+	estSize int
 }
 
 type subscriber struct {
@@ -72,6 +210,7 @@ type subscriber struct {
 type DB struct {
 	cfg       Config
 	transport transport.Transport
+	keyRing   *crypto.KeyRing
 	logger    *slog.Logger
 
 	snapshot atomic.Pointer[DBSnapshot]
@@ -80,12 +219,18 @@ type DB struct {
 	writeMu sync.Mutex
 	ckptMu  sync.Mutex
 
+	// Per-row, per-UNIQUE-value & per-FK pending write locks preventing concurrent sync/Tx races.
+	pendingRows     map[outboxKey]struct{}
+	pendingUnique   map[uniqueKey]struct{}
+	pendingFKRefs   map[fkRefKey]int // in-flight child writes referencing parent (table, col, val)
+	pendingDeleteFK map[fkRefKey]int // in-flight parent deletes/rekeys removing parent (table, col, val)
+
 	// Watermark tracking for safe multi-bot crash recovery.
 	nextInFlightID    uint64
 	inFlightWatermark map[uint64]int64
 	maxCommittedMsgID atomic.Int64
 
-	// Checkpoint state
+	// Checkpoint state & split-brain fence
 	lastShards        map[string][]types.ShardRef
 	lastCkptDirty     map[string]uint64
 	lastManifestRef   types.RowRef
@@ -95,12 +240,17 @@ type DB struct {
 	lastCheckpointAt  time.Time
 	opsSinceCkpt      int
 	walMsgIDs         []int64
+	ckptWake          chan struct{}
+	fenced            atomic.Bool
 
-	// Async coalescing outbox (keyed by (table, id) to collapse rapid PATCHes)
-	outboxMu    sync.Mutex
-	outboxMap   map[outboxKey]*outboxItem
-	outboxOrder []outboxKey
-	outboxWake  chan struct{}
+	// Bounded async coalescing outbox (flushed in compressed/batched #_sys wal_v1 batches!)
+	outboxMu            sync.Mutex
+	outboxMap           map[outboxKey]*outboxItem
+	outboxOrder         []outboxKey
+	outboxBytes         int
+	outboxInFlightItems int
+	outboxInFlightBytes int
+	outboxWake          chan struct{}
 
 	// Batch delete queue (Bot API 7.0 deleteMessages <=100 IDs/call)
 	delMu    sync.Mutex
@@ -127,10 +277,16 @@ func New(tr transport.Transport, cfg Config) *DB {
 	db := &DB{
 		cfg:               cfg,
 		transport:         tr,
+		keyRing:           cfg.KeyRing,
 		logger:            cfg.Logger,
+		pendingRows:       make(map[outboxKey]struct{}),
+		pendingUnique:     make(map[uniqueKey]struct{}),
+		pendingFKRefs:     make(map[fkRefKey]int),
+		pendingDeleteFK:   make(map[fkRefKey]int),
 		inFlightWatermark: make(map[uint64]int64),
 		lastShards:        make(map[string][]types.ShardRef),
 		lastCkptDirty:     make(map[string]uint64),
+		ckptWake:          make(chan struct{}, 1),
 		outboxMap:         make(map[outboxKey]*outboxItem),
 		outboxWake:        make(chan struct{}, 1),
 		subs:              make(map[uint64]*subscriber),
@@ -160,7 +316,9 @@ func (db *DB) Open(ctx context.Context) error {
 	return nil
 }
 
-// Close flushes pending async writes, WAL entries, deletes, and takes a final checkpoint.
+// Close stops background workers and goes straight to a final sharded CheckpointNow
+// (all committed async rows are persisted inside the gzipped table shards in 1 shot,
+// avoiding serial per-row outbox starvation inside the shutdown deadline!).
 func (db *DB) Close(ctx context.Context) error {
 	if !db.opened.Swap(false) {
 		return nil
@@ -170,18 +328,20 @@ func (db *DB) Close(ctx context.Context) error {
 	}
 	db.wg.Wait()
 
-	// Drain any remaining async outbox, WAL, and delete batches gracefully.
-	db.flushOutboxOnce(ctx)
+	if db.fenced.Load() {
+		return types.ErrFenced
+	}
 	db.flushWALOnce(ctx)
+	err := db.CheckpointNow(ctx)
 	db.flushDeletesOnce(ctx)
-	return db.CheckpointNow(ctx)
+	return err
 }
 
 func (db *DB) StorageTopicID() int64 {
 	return db.snapshot.Load().StorageTopicID
 }
 
-// --- Watermark helpers ---
+// --- Watermark & Op-Threshold helpers ---
 
 func (db *DB) recordCommittedMsgID(id int64) {
 	if id <= 0 {
@@ -219,9 +379,25 @@ func (db *DB) computeSafeScanFromLocked() int64 {
 	return safe
 }
 
+func (db *DB) recordOpsLocked(n int) {
+	if n <= 0 {
+		return
+	}
+	db.opsSinceCkpt += n
+	if db.opsSinceCkpt >= db.cfg.CheckpointOpsThreshold {
+		select {
+		case db.ckptWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
 // --- DDL Operations ---
 
 func (db *DB) CreateTable(ctx context.Context, s types.TableSchema) (*types.TableSchema, error) {
+	if db.fenced.Load() {
+		return nil, types.ErrFenced
+	}
 	if err := schema.ValidateTableSchema(&s); err != nil {
 		return nil, err
 	}
@@ -232,7 +408,6 @@ func (db *DB) CreateTable(ctx context.Context, s types.TableSchema) (*types.Tabl
 		db.writeMu.Unlock()
 		return nil, fmt.Errorf("%w: %q", types.ErrTableExists, s.Name)
 	}
-	// Validate any foreign key target tables exist.
 	for _, col := range s.Columns {
 		if col.References != "" {
 			refTbl := splitRefTable(col.References)
@@ -247,7 +422,6 @@ func (db *DB) CreateTable(ctx context.Context, s types.TableSchema) (*types.Tabl
 	schemaTopicID := cur.SchemaTopicID
 	db.writeMu.Unlock()
 
-	// Telegram I/O outside lock: create Forum Topic for the table.
 	topicID, err := db.transport.CreateTopic(ctx, "#"+s.Name)
 	if err != nil {
 		return nil, fmt.Errorf("create table topic: %w", err)
@@ -259,7 +433,6 @@ func (db *DB) CreateTable(ctx context.Context, s types.TableSchema) (*types.Tabl
 	s.CreatedAt = now
 	s.UpdatedAt = now
 
-	// Post schema record in #_schema and summary header in the table topic (best-effort informational).
 	schemaBytes, _ := json.Marshal(map[string]any{"_tgdb": "schema_v1", "schema": s})
 	if ref, err := db.transport.PutRow(ctx, schemaTopicID, schemaBytes, ""); err == nil {
 		db.recordCommittedMsgID(ref.MsgID)
@@ -281,14 +454,26 @@ func (db *DB) CreateTable(ctx context.Context, s types.TableSchema) (*types.Tabl
 	db.snapshot.Store(nextSnap)
 	db.writeMu.Unlock()
 
-	// DDL forces immediate incremental manifest checkpoint so recovery never needs DDL replay.
+	// DDL MUST checkpoint cleanly; roll back snapshot if checkpoint fails so recovery stays consistent.
 	if err := db.CheckpointNow(ctx); err != nil {
-		db.logger.Warn("post-DDL checkpoint failed", "table", s.Name, "err", err)
+		db.writeMu.Lock()
+		live := db.snapshot.Load()
+		if tbl, ok := live.Tables[s.Name]; ok && tbl.TopicID == topicID && tbl.CommittedRowCount() == 0 {
+			rb := live.CloneShallow()
+			delete(rb.Tables, s.Name)
+			db.snapshot.Store(rb)
+		}
+		db.writeMu.Unlock()
+		_ = db.transport.DeleteTopic(context.Background(), topicID)
+		return nil, fmt.Errorf("commit DDL checkpoint for %q: %w", s.Name, err)
 	}
 	return s.Clone(), nil
 }
 
 func (db *DB) AlterTable(ctx context.Context, table string, patch types.SchemaPatch) (*types.TableSchema, error) {
+	if db.fenced.Load() {
+		return nil, types.ErrFenced
+	}
 	db.writeMu.Lock()
 	cur := db.snapshot.Load()
 	origTbl, ok := cur.Tables[table]
@@ -301,9 +486,14 @@ func (db *DB) AlterTable(ctx context.Context, table string, patch types.SchemaPa
 		db.writeMu.Unlock()
 		return nil, err
 	}
+	for _, add := range patch.AddColumns {
+		if add.NotNull && add.Default == nil && db.tableHasPendingLocked(table) {
+			db.writeMu.Unlock()
+			return nil, fmt.Errorf("%w: cannot add NOT NULL column %q without default while writes are in flight on %q", types.ErrConflict, add.Name, table)
+		}
+	}
 	nextSchema.UpdatedAt = time.Now().UTC().UnixNano()
 
-	// Eagerly validate tightening constraints (NOT NULL without default, UNIQUE, FK) against existing rows.
 	now := time.Now().UTC()
 	nextSnap, nextTbl, _ := cur.CloneWithTable(table)
 	nextTbl.Schema = nextSchema
@@ -332,10 +522,9 @@ func (db *DB) AlterTable(ctx context.Context, table string, patch types.SchemaPa
 		return nil, valErr
 	}
 	for _, rec := range updatedRows {
-		nextTbl.Rows.Set(rec)
+		nextTbl.SetRow(rec)
 	}
 
-	// Rebuild secondary indexes and verify UNIQUE constraints eagerly.
 	rebuildTableIndexes(nextTbl)
 	for _, col := range nextSchema.Columns {
 		if col.Unique && !col.PrimaryKey {
@@ -363,6 +552,7 @@ func (db *DB) AlterTable(ctx context.Context, table string, patch types.SchemaPa
 	}
 
 	schemaTopicID := cur.SchemaTopicID
+	expectedDirtyVer := nextTbl.DirtyVer
 	db.snapshot.Store(nextSnap)
 	db.writeMu.Unlock()
 
@@ -371,12 +561,34 @@ func (db *DB) AlterTable(ctx context.Context, table string, patch types.SchemaPa
 		db.recordCommittedMsgID(ref.MsgID)
 	}
 	if err := db.CheckpointNow(ctx); err != nil {
-		db.logger.Warn("post-ALTER checkpoint failed", "table", table, "err", err)
+		// Roll back schema version change if DDL checkpoint failed without losing concurrent row commits.
+		db.writeMu.Lock()
+		live := db.snapshot.Load()
+		if liveTbl, exists := live.Tables[table]; exists && liveTbl.Schema.Version == nextSchema.Version {
+			rb := live.CloneShallow()
+			if liveTbl.DirtyVer == expectedDirtyVer {
+				rb.Tables[table] = origTbl
+			} else {
+				cp := liveTbl.Copy()
+				cp.Schema = origTbl.Schema
+				rebuildTableIndexes(cp)
+				rb.Tables[table] = cp
+			}
+			db.snapshot.Store(rb)
+		}
+		db.writeMu.Unlock()
+		return nil, fmt.Errorf("commit ALTER TABLE checkpoint for %q: %w", table, err)
 	}
 	return nextSchema.Clone(), nil
 }
 
 func (db *DB) DropTable(ctx context.Context, table string) error {
+	if db.fenced.Load() {
+		return types.ErrFenced
+	}
+	if table == "_storage_buckets" || table == "_storage_objects" {
+		return fmt.Errorf("%w: cannot drop system storage table %q", types.ErrForbidden, table)
+	}
 	db.writeMu.Lock()
 	cur := db.snapshot.Load()
 	tbl, ok := cur.Tables[table]
@@ -384,7 +596,6 @@ func (db *DB) DropTable(ctx context.Context, table string) error {
 		db.writeMu.Unlock()
 		return fmt.Errorf("%w: %q", types.ErrTableNotFound, table)
 	}
-	// Reject DROP TABLE if another table has an FK pointing to it.
 	for otherName, other := range cur.Tables {
 		if otherName == table {
 			continue
@@ -426,17 +637,28 @@ func (db *DB) ListTables() []*types.TableSchema {
 
 // --- Lock-Free Query ---
 
-func (db *DB) Query(_ context.Context, q types.QueryPlan) (types.QueryResult, error) {
+func (db *DB) Query(ctx context.Context, q types.QueryPlan) (types.QueryResult, error) {
 	snap := db.snapshot.Load()
-	return ExecuteQuery(snap, q)
+	return ExecuteQuery(ctx, snap, q)
 }
 
 // --- DML: INSERT / UPDATE / DELETE ---
 
 func (db *DB) Insert(ctx context.Context, table string, rows []map[string]any, opts types.WriteOpts) ([]types.RowRecord, error) {
+	if db.fenced.Load() {
+		return nil, types.ErrFenced
+	}
 	if len(rows) == 0 {
 		return nil, nil
 	}
+
+	// Enforce bounded async outbox backpressure BEFORE mutating in-memory state!
+	if opts.Durability == types.DurabilityAsync {
+		if err := db.checkOutboxCapacity(len(rows)); err != nil {
+			return nil, err
+		}
+	}
+
 	now := time.Now().UTC()
 	nowNS := now.UnixNano()
 
@@ -449,6 +671,10 @@ func (db *DB) Insert(ctx context.Context, table string, rows []map[string]any, o
 
 	// Phase 1 (microsecond lock): validate schema, UNIQUE, FK, allocate serials, reserve slots.
 	db.writeMu.Lock()
+	if db.fenced.Load() {
+		db.writeMu.Unlock()
+		return nil, types.ErrFenced
+	}
 	cur := db.snapshot.Load()
 	nextSnap, nextTbl, ok := cur.CloneWithTable(table)
 	if !ok {
@@ -457,6 +683,10 @@ func (db *DB) Insert(ctx context.Context, table string, rows []map[string]any, o
 	}
 
 	preps := make([]prepared, 0, len(rows))
+	var reservedKeys []outboxKey
+	var reservedUnique []uniqueKey
+	var reservedFKRefs []fkRefKey
+	batchUnique := make(map[uniqueKey]struct{})
 	for _, input := range rows {
 		pk, cols, err := schema.PrepareInsertRow(nextTbl.Schema, input, now, func() int64 {
 			nextTbl.Seq++
@@ -466,6 +696,22 @@ func (db *DB) Insert(ctx context.Context, table string, rows []map[string]any, o
 			db.writeMu.Unlock()
 			return nil, err
 		}
+		k := outboxKey{table: table, id: pk}
+		if _, busy := db.pendingRows[k]; busy {
+			db.writeMu.Unlock()
+			return nil, fmt.Errorf("%w: row %s.%s has a concurrent in-flight write", types.ErrConflict, table, pk)
+		}
+		uKeys := makeUniqueKeys(nextTbl.Schema, cols)
+		for _, uk := range uKeys {
+			if _, busy := db.pendingUnique[uk]; busy {
+				db.writeMu.Unlock()
+				return nil, fmt.Errorf("%w: duplicate pending value for unique column %q.%q", types.ErrConflict, table, uk.col)
+			}
+			if _, dup := batchUnique[uk]; dup {
+				db.writeMu.Unlock()
+				return nil, fmt.Errorf("%w: duplicate value for unique column %q.%q", types.ErrConflict, table, uk.col)
+			}
+		}
 		if err := checkUniqueConstraints(nextTbl, pk, cols, ""); err != nil {
 			db.writeMu.Unlock()
 			return nil, err
@@ -474,20 +720,34 @@ func (db *DB) Insert(ctx context.Context, table string, rows []map[string]any, o
 			db.writeMu.Unlock()
 			return nil, err
 		}
-
-		dataJSON, err := schema.EncodeRowData(cols)
-		if err != nil {
-			db.writeMu.Unlock()
-			return nil, err
+		fkRefs := collectChildFKRefs(nextTbl.Schema, cols)
+		for _, fk := range fkRefs {
+			if db.pendingDeleteFK[fk] > 0 {
+				db.writeMu.Unlock()
+				return nil, fmt.Errorf("%w: referenced row in %s.%s has a concurrent in-flight delete", types.ErrForeignKey, fk.table, fk.col)
+			}
 		}
-		env := types.Envelope{
-			Table:     table,
+
+		state := types.RowPendingInsert
+		if opts.Durability == types.DurabilityAsync {
+			state = types.RowCommitted
+		}
+		rec := types.RowRecord{
 			ID:        pk,
 			Ver:       1,
 			SchemaVer: nextTbl.Schema.Version,
 			CreatedAt: nowNS,
 			UpdatedAt: nowNS,
-			Data:      dataJSON,
+			Ref:       types.RowRef{TopicID: nextTbl.TopicID},
+			State:     state,
+			Cols:      cols,
+		}
+		ensurePKVal(nextTbl.Schema, &rec)
+
+		env, err := db.buildRowEnvelope(table, rec)
+		if err != nil {
+			db.writeMu.Unlock()
+			return nil, err
 		}
 		payload, err := json.Marshal(env)
 		if err != nil {
@@ -504,44 +764,49 @@ func (db *DB) Insert(ctx context.Context, table string, rows []map[string]any, o
 			Ver:       1,
 			SchemaVer: nextTbl.Schema.Version,
 			IsDoc:     true,
+			KeyID:     env.KeyID,
 		})
 
-		state := types.RowPendingInsert
-		if opts.Durability == types.DurabilityAsync {
-			state = types.RowCommitted
-		}
-		rec := types.RowRecord{
-			ID:        pk,
-			Ver:       1,
-			SchemaVer: nextTbl.Schema.Version,
-			CreatedAt: nowNS,
-			UpdatedAt: nowNS,
-			Ref:       types.RowRef{TopicID: nextTbl.TopicID},
-			State:     state,
-			Cols:      cols,
-		}
-		nextTbl.Rows.Set(rec)
+		nextTbl.SetRow(rec)
 		indexInsertRow(nextTbl, rec)
 		nextTbl.DirtyVer++
 
 		var inf uint64
 		if opts.Durability == types.DurabilitySync {
 			inf = db.beginInFlightLocked()
+			reservedKeys = append(reservedKeys, k)
+			for _, uk := range uKeys {
+				batchUnique[uk] = struct{}{}
+				reservedUnique = append(reservedUnique, uk)
+			}
+			reservedFKRefs = append(reservedFKRefs, fkRefs...)
+		} else {
+			for _, uk := range uKeys {
+				batchUnique[uk] = struct{}{}
+			}
 		}
 		preps = append(preps, prepared{rec: rec, payload: payload, caption: string(capJSON), inFlight: inf})
 	}
 
+	for _, k := range reservedKeys {
+		db.pendingRows[k] = struct{}{}
+	}
+	for _, uk := range reservedUnique {
+		db.pendingUnique[uk] = struct{}{}
+	}
+	for _, fk := range reservedFKRefs {
+		db.pendingFKRefs[fk]++
+	}
 	db.snapshot.Store(nextSnap)
 	if opts.Durability == types.DurabilityAsync {
-		db.opsSinceCkpt += len(preps)
+		db.recordOpsLocked(len(preps))
 	}
 	db.writeMu.Unlock()
 
-	// Async path: enqueue into coalescing outbox, emit realtime, return immediately.
 	if opts.Durability == types.DurabilityAsync {
 		out := make([]types.RowRecord, len(preps))
 		for i, p := range preps {
-			db.enqueueOutbox(outboxItem{kind: outboxUpsert, table: table, rec: p.rec})
+			db.enqueueOutbox(outboxItem{kind: outboxUpsert, table: table, rec: p.rec, estSize: len(p.payload)})
 			db.publishChange(types.ChangeEvent{
 				Op:        types.OpInsert,
 				Table:     table,
@@ -557,7 +822,7 @@ func (db *DB) Insert(ctx context.Context, table string, rows []map[string]any, o
 
 	// Phase 2 (NO lock held): Telegram I/O for sync writes.
 	committed := make([]types.RowRecord, 0, len(preps))
-	var failedIdx int = -1
+	failedIdx := -1
 	var ioErr error
 	for i := range preps {
 		p := &preps[i]
@@ -573,29 +838,53 @@ func (db *DB) Insert(ctx context.Context, table string, rows []map[string]any, o
 		committed = append(committed, p.rec)
 	}
 
-	// Phase 3 (microsecond lock): commit succeeded rows, roll back failed/unattempted reservations.
+	// Phase 3 (microsecond lock): commit succeeded rows, project onto any concurrent ALTER TABLE
+	// schema evolution, re-index cleanly, and roll back failed reservations.
 	db.writeMu.Lock()
 	cur = db.snapshot.Load()
 	commitSnap, commitTbl, exists := cur.CloneWithTable(table)
 	if exists {
-		for _, rec := range committed {
-			commitTbl.Rows.Set(rec)
+		for i, rec := range committed {
+			if old, had := commitTbl.GetRow(rec.ID); had {
+				indexDeleteRow(commitTbl, old)
+			}
+			if rec.SchemaVer < commitTbl.Schema.Version {
+				rec.Cols = schema.ProjectRowLazily(commitTbl.Schema, rec.Cols, now)
+				rec.SchemaVer = commitTbl.Schema.Version
+				committed[i] = rec
+			}
+			commitTbl.SetRow(rec)
+			indexInsertRow(commitTbl, rec)
 			commitTbl.DirtyVer++
 		}
 		if failedIdx >= 0 {
 			for i := failedIdx; i < len(preps); i++ {
 				r := preps[i].rec
-				commitTbl.Rows.Delete(types.RowRecord{ID: r.ID})
-				indexDeleteRow(commitTbl, r)
+				if old, had := commitTbl.GetRow(r.ID); had {
+					commitTbl.DeleteRow(old)
+					indexDeleteRow(commitTbl, old)
+				} else {
+					commitTbl.DeleteRow(r)
+					indexDeleteRow(commitTbl, r)
+				}
 				commitTbl.DirtyVer++
 			}
 		}
 		db.snapshot.Store(commitSnap)
 	}
+	for _, k := range reservedKeys {
+		delete(db.pendingRows, k)
+	}
+	for _, uk := range reservedUnique {
+		delete(db.pendingUnique, uk)
+	}
+	for _, fk := range reservedFKRefs {
+		db.releaseFKRefLocked(fk)
+	}
 	for _, p := range preps {
 		db.endInFlightLocked(p.inFlight)
 	}
-	db.opsSinceCkpt += len(committed)
+	db.recordOpsLocked(len(committed))
 	db.writeMu.Unlock()
 
 	for _, rec := range committed {
@@ -616,6 +905,9 @@ func (db *DB) Insert(ctx context.Context, table string, rows []map[string]any, o
 }
 
 func (db *DB) Update(ctx context.Context, table string, filters []types.FilterCondition, patch map[string]any, opts types.WriteOpts) ([]types.RowRecord, error) {
+	if db.fenced.Load() {
+		return nil, types.ErrFenced
+	}
 	now := time.Now().UTC()
 	nowNS := now.UnixNano()
 
@@ -627,10 +919,16 @@ func (db *DB) Update(ctx context.Context, table string, filters []types.FilterCo
 		inFlight uint64
 	}
 
-	// Phase 1 (microsecond lock): find matching rows, validate patch + UNIQUE + FK + optimistic _v.
+	// Phase 1 (microsecond lock): validate patch + UNIQUE + FK + optimistic _v + pendingRows.
+	// CRITICAL FIX: For DurabilitySync, DO NOT publish updated rows into db.snapshot before
+	// Telegram I/O completes (zero dirty reads, zero uncommitted rows in CheckpointNow!).
 	db.writeMu.Lock()
+	if db.fenced.Load() {
+		db.writeMu.Unlock()
+		return nil, types.ErrFenced
+	}
 	cur := db.snapshot.Load()
-	res, err := ExecuteQuery(cur, types.QueryPlan{Table: table, Filters: filters})
+	res, err := ExecuteQuery(ctx, cur, types.QueryPlan{Table: table, Filters: filters})
 	if err != nil {
 		db.writeMu.Unlock()
 		return nil, err
@@ -639,47 +937,95 @@ func (db *DB) Update(ctx context.Context, table string, filters []types.FilterCo
 		db.writeMu.Unlock()
 		return nil, nil
 	}
+	if opts.Durability == types.DurabilityAsync {
+		if err := db.checkOutboxCapacity(len(res.Rows)); err != nil {
+			db.writeMu.Unlock()
+			return nil, err
+		}
+	}
 
-	nextSnap, nextTbl, _ := cur.CloneWithTable(table)
+	// Stage changes on a CoW copy to validate cross-row UNIQUE & FK constraints cleanly.
+	stagedSnap, stagedTbl, _ := cur.CloneWithTable(table)
 	sysTopicID := cur.SysTopicID
 	epoch := cur.Epoch
 	upds := make([]pendingUpd, 0, len(res.Rows))
+	var reservedKeys []outboxKey
+	var reservedUnique []uniqueKey
+	var reservedFKRefs []fkRefKey
+	var reservedDeleteFK []fkRefKey
+	batchUnique := make(map[uniqueKey]struct{})
 
 	for _, oldRec := range res.Rows {
+		k := outboxKey{table: table, id: oldRec.ID}
+		if _, busy := db.pendingRows[k]; busy {
+			db.writeMu.Unlock()
+			return nil, fmt.Errorf("%w: row %s.%s has a concurrent in-flight write", types.ErrConflict, table, oldRec.ID)
+		}
 		if opts.ExpectedVersion != nil && oldRec.Ver != *opts.ExpectedVersion {
 			db.writeMu.Unlock()
 			return nil, fmt.Errorf("%w: optimistic lock mismatch on %s.%s (expected v%d, actual v%d)",
 				types.ErrConflict, table, oldRec.ID, *opts.ExpectedVersion, oldRec.Ver)
 		}
-		nextCols, err := schema.PrepareUpdateRow(nextTbl.Schema, oldRec.Cols, patch)
+		nextCols, err := schema.PrepareUpdateRow(stagedTbl.Schema, oldRec.Cols, patch)
 		if err != nil {
 			db.writeMu.Unlock()
 			return nil, err
 		}
-		if err := checkUniqueConstraints(nextTbl, oldRec.ID, nextCols, oldRec.ID); err != nil {
+		uKeys := makeUniqueKeys(stagedTbl.Schema, nextCols)
+		for _, uk := range uKeys {
+			if _, busy := db.pendingUnique[uk]; busy {
+				db.writeMu.Unlock()
+				return nil, fmt.Errorf("%w: duplicate pending value for unique column %q.%q", types.ErrConflict, table, uk.col)
+			}
+			if _, dup := batchUnique[uk]; dup {
+				db.writeMu.Unlock()
+				return nil, fmt.Errorf("%w: duplicate value for unique column %q.%q", types.ErrConflict, table, uk.col)
+			}
+		}
+		if err := checkUniqueConstraints(stagedTbl, oldRec.ID, nextCols, oldRec.ID); err != nil {
 			db.writeMu.Unlock()
 			return nil, err
 		}
-		if err := checkForeignKeysOnWrite(nextSnap, nextTbl.Schema, nextCols); err != nil {
+		if err := checkForeignKeysOnWrite(stagedSnap, stagedTbl.Schema, nextCols); err != nil {
 			db.writeMu.Unlock()
 			return nil, err
+		}
+		fkRefs := collectChildFKRefs(stagedTbl.Schema, nextCols)
+		for _, fk := range fkRefs {
+			if db.pendingDeleteFK[fk] > 0 {
+				db.writeMu.Unlock()
+				return nil, fmt.Errorf("%w: referenced row in %s.%s has a concurrent in-flight delete", types.ErrForeignKey, fk.table, fk.col)
+			}
 		}
 
-		newVer := oldRec.Ver + 1
-		dataJSON, err := schema.EncodeRowData(nextCols)
+		newRec := types.RowRecord{
+			ID:        oldRec.ID,
+			PKVal:     oldRec.PKVal,
+			Ver:       oldRec.Ver + 1,
+			SchemaVer: stagedTbl.Schema.Version,
+			CreatedAt: oldRec.CreatedAt,
+			UpdatedAt: nowNS,
+			Ref:       oldRec.Ref,
+			State:     types.RowCommitted,
+			Cols:      nextCols,
+		}
+		changedParentFK := collectParentChangedFKKeys(cur, table, oldRec, newRec)
+		if len(changedParentFK) > 0 {
+			if err := checkForeignKeysOnDelete(cur, table, oldRec); err != nil {
+				db.writeMu.Unlock()
+				return nil, err
+			}
+			for _, fk := range changedParentFK {
+				if db.pendingFKRefs[fk] > 0 {
+					db.writeMu.Unlock()
+					return nil, fmt.Errorf("%w: cannot update referenced value in %q; referenced by concurrent in-flight child write", types.ErrForeignKey, table)
+				}
+			}
+		}
+		env, err := db.buildRowEnvelope(table, newRec)
 		if err != nil {
 			db.writeMu.Unlock()
 			return nil, err
-		}
-		env := types.Envelope{
-			Table:     table,
-			ID:        oldRec.ID,
-			Ver:       newVer,
-			SchemaVer: nextTbl.Schema.Version,
-			BotID:     oldRec.Ref.BotID,
-			CreatedAt: oldRec.CreatedAt,
-			UpdatedAt: nowNS,
-			Data:      dataJSON,
 		}
 		payload, err := json.Marshal(env)
 		if err != nil {
@@ -693,32 +1039,31 @@ func (db *DB) Update(ctx context.Context, table string, filters []types.FilterCo
 		capJSON, _ := json.Marshal(types.DocCaption{
 			Table:     table,
 			ID:        oldRec.ID,
-			Ver:       newVer,
-			SchemaVer: nextTbl.Schema.Version,
+			Ver:       newRec.Ver,
+			SchemaVer: stagedTbl.Schema.Version,
 			IsDoc:     true,
+			KeyID:     env.KeyID,
 		})
 
-		newRec := types.RowRecord{
-			ID:        oldRec.ID,
-			Ver:       newVer,
-			SchemaVer: nextTbl.Schema.Version,
-			CreatedAt: oldRec.CreatedAt,
-			UpdatedAt: nowNS,
-			Ref:       oldRec.Ref,
-			State:     types.RowCommitted,
-			Cols:      nextCols,
-		}
-
-		// Apply in-memory immediately for async; for sync we also update index reservations
-		// and roll back cleanly if Telegram I/O fails.
-		indexDeleteRow(nextTbl, oldRec)
-		nextTbl.Rows.Set(newRec)
-		indexInsertRow(nextTbl, newRec)
-		nextTbl.DirtyVer++
+		indexDeleteRow(stagedTbl, oldRec)
+		stagedTbl.SetRow(newRec)
+		indexInsertRow(stagedTbl, newRec)
+		stagedTbl.DirtyVer++
 
 		var inf uint64
 		if opts.Durability == types.DurabilitySync {
 			inf = db.beginInFlightLocked()
+			reservedKeys = append(reservedKeys, k)
+			for _, uk := range uKeys {
+				batchUnique[uk] = struct{}{}
+				reservedUnique = append(reservedUnique, uk)
+			}
+			reservedFKRefs = append(reservedFKRefs, fkRefs...)
+			reservedDeleteFK = append(reservedDeleteFK, changedParentFK...)
+		} else {
+			for _, uk := range uKeys {
+				batchUnique[uk] = struct{}{}
+			}
 		}
 		upds = append(upds, pendingUpd{
 			oldRec:   oldRec,
@@ -729,16 +1074,14 @@ func (db *DB) Update(ctx context.Context, table string, filters []types.FilterCo
 		})
 	}
 
-	db.snapshot.Store(nextSnap)
 	if opts.Durability == types.DurabilityAsync {
-		db.opsSinceCkpt += len(upds)
-	}
-	db.writeMu.Unlock()
+		db.snapshot.Store(stagedSnap)
+		db.recordOpsLocked(len(upds))
+		db.writeMu.Unlock()
 
-	if opts.Durability == types.DurabilityAsync {
 		out := make([]types.RowRecord, len(upds))
 		for i, u := range upds {
-			db.enqueueOutbox(outboxItem{kind: outboxUpsert, table: table, rec: u.newRec, oldRef: u.oldRec.Ref})
+			db.enqueueOutbox(outboxItem{kind: outboxUpsert, table: table, rec: u.newRec, oldRef: u.oldRec.Ref, estSize: len(u.payload)})
 			db.publishChange(types.ChangeEvent{
 				Op:        types.OpUpdate,
 				Table:     table,
@@ -753,11 +1096,25 @@ func (db *DB) Update(ctx context.Context, table string, filters []types.FilterCo
 		return out, nil
 	}
 
-	// Phase 2 (NO lock): Telegram Hybrid Edit / CoW Re-home + minimal WAL on in-place edits.
+	// Sync mode: reserve pendingRows, pendingUnique & FK pins WITHOUT modifying visible db.snapshot yet!
+	for _, k := range reservedKeys {
+		db.pendingRows[k] = struct{}{}
+	}
+	for _, uk := range reservedUnique {
+		db.pendingUnique[uk] = struct{}{}
+	}
+	for _, fk := range reservedFKRefs {
+		db.pendingFKRefs[fk]++
+	}
+	for _, fk := range reservedDeleteFK {
+		db.pendingDeleteFK[fk]++
+	}
+	db.writeMu.Unlock()
+
+	// Phase 2 (NO lock): Telegram Hybrid Edit / CoW Re-home + durable sync WAL on in-place edits.
 	var walEntries []types.WALEntry
 	var obsoleteMsgIDs []int64
 	succeeded := make([]pendingUpd, 0, len(upds))
-	var failedIdx = -1
 	var ioErr error
 
 	for i := range upds {
@@ -772,7 +1129,6 @@ func (db *DB) Update(ctx context.Context, table string, filters []types.FilterCo
 			newRef, rehomed, err = db.transport.UpdateRow(ctx, u.oldRec.Ref, u.payload, u.caption)
 		}
 		if err != nil {
-			failedIdx = i
 			ioErr = err
 			break
 		}
@@ -783,7 +1139,6 @@ func (db *DB) Update(ctx context.Context, table string, filters []types.FilterCo
 				obsoleteMsgIDs = append(obsoleteMsgIDs, u.oldRec.Ref.MsgID)
 			}
 		} else {
-			// In-place edit leaves no new msg_id: record compact pointer in #_sys WAL.
 			walEntries = append(walEntries, types.WALEntry{
 				Op:      "upd",
 				Table:   table,
@@ -799,39 +1154,70 @@ func (db *DB) Update(ctx context.Context, table string, filters []types.FilterCo
 		succeeded = append(succeeded, *u)
 	}
 
+	// CRITICAL FIX: Never swallow sync WAL errors! If in-place WAL fails, fail loudly
+	// (we don't commit the un-WAL'd in-place edits into visible RAM state).
 	if len(walEntries) > 0 {
 		if err := db.writeWALBatch(ctx, sysTopicID, epoch, walEntries); err != nil {
-			db.logger.Warn("sync WAL flush failed", "table", table, "err", err)
+			db.writeMu.Lock()
+			for _, k := range reservedKeys {
+				delete(db.pendingRows, k)
+			}
+			for _, uk := range reservedUnique {
+				delete(db.pendingUnique, uk)
+			}
+			for _, fk := range reservedFKRefs {
+				db.releaseFKRefLocked(fk)
+			}
+			for _, fk := range reservedDeleteFK {
+				db.releaseDeleteFKLocked(fk)
+			}
+			for _, u := range upds {
+				db.endInFlightLocked(u.inFlight)
+			}
+			db.writeMu.Unlock()
+			return nil, fmt.Errorf("sync update WAL commit failed: %w", err)
 		}
 	}
 	if len(obsoleteMsgIDs) > 0 {
 		db.enqueueDeletes(obsoleteMsgIDs...)
 	}
 
-	// Phase 3 (microsecond lock): update RowRefs for succeeded rows, revert failed ones.
+	// Phase 3 (microsecond lock): atomically publish ONLY succeeded updates into db.snapshot!
 	db.writeMu.Lock()
 	cur = db.snapshot.Load()
 	commitSnap, commitTbl, exists := cur.CloneWithTable(table)
-	if exists {
-		for _, u := range succeeded {
-			commitTbl.Rows.Set(u.newRec)
+	if exists && len(succeeded) > 0 {
+		for i := range succeeded {
+			u := &succeeded[i]
+			if liveOld, ok := commitTbl.GetRow(u.oldRec.ID); ok {
+				indexDeleteRow(commitTbl, liveOld)
+			}
+			if u.newRec.SchemaVer < commitTbl.Schema.Version {
+				u.newRec.Cols = schema.ProjectRowLazily(commitTbl.Schema, u.newRec.Cols, now)
+				u.newRec.SchemaVer = commitTbl.Schema.Version
+			}
+			commitTbl.SetRow(u.newRec)
+			indexInsertRow(commitTbl, u.newRec)
 			commitTbl.DirtyVer++
 		}
-		if failedIdx >= 0 {
-			for i := failedIdx; i < len(upds); i++ {
-				u := upds[i]
-				indexDeleteRow(commitTbl, u.newRec)
-				commitTbl.Rows.Set(u.oldRec)
-				indexInsertRow(commitTbl, u.oldRec)
-				commitTbl.DirtyVer++
-			}
-		}
 		db.snapshot.Store(commitSnap)
+	}
+	for _, k := range reservedKeys {
+		delete(db.pendingRows, k)
+	}
+	for _, uk := range reservedUnique {
+		delete(db.pendingUnique, uk)
+	}
+	for _, fk := range reservedFKRefs {
+		db.releaseFKRefLocked(fk)
+	}
+	for _, fk := range reservedDeleteFK {
+		db.releaseDeleteFKLocked(fk)
 	}
 	for _, u := range upds {
 		db.endInFlightLocked(u.inFlight)
 	}
-	db.opsSinceCkpt += len(succeeded)
+	db.recordOpsLocked(len(succeeded))
 	db.writeMu.Unlock()
 
 	out := make([]types.RowRecord, len(succeeded))
@@ -854,11 +1240,18 @@ func (db *DB) Update(ctx context.Context, table string, filters []types.FilterCo
 }
 
 func (db *DB) Delete(ctx context.Context, table string, filters []types.FilterCondition, opts types.WriteOpts) ([]types.RowRecord, error) {
+	if db.fenced.Load() {
+		return nil, types.ErrFenced
+	}
 	nowNS := time.Now().UTC().UnixNano()
 
 	db.writeMu.Lock()
+	if db.fenced.Load() {
+		db.writeMu.Unlock()
+		return nil, types.ErrFenced
+	}
 	cur := db.snapshot.Load()
-	res, err := ExecuteQuery(cur, types.QueryPlan{Table: table, Filters: filters})
+	res, err := ExecuteQuery(ctx, cur, types.QueryPlan{Table: table, Filters: filters})
 	if err != nil {
 		db.writeMu.Unlock()
 		return nil, err
@@ -867,31 +1260,52 @@ func (db *DB) Delete(ctx context.Context, table string, filters []types.FilterCo
 		db.writeMu.Unlock()
 		return nil, nil
 	}
-
-	// Enforce v1 FK RESTRICT before deleting.
-	for _, rec := range res.Rows {
-		if err := checkForeignKeysOnDelete(cur, table, rec); err != nil {
+	if opts.Durability == types.DurabilityAsync {
+		if err := db.checkOutboxCapacity(len(res.Rows)); err != nil {
 			db.writeMu.Unlock()
 			return nil, err
 		}
 	}
 
-	nextSnap, nextTbl, _ := cur.CloneWithTable(table)
+	var reservedKeys []outboxKey
+	var reservedDeleteFK []fkRefKey
+	for _, rec := range res.Rows {
+		k := outboxKey{table: table, id: rec.ID}
+		if _, busy := db.pendingRows[k]; busy {
+			db.writeMu.Unlock()
+			return nil, fmt.Errorf("%w: row %s.%s has a concurrent in-flight write", types.ErrConflict, table, rec.ID)
+		}
+		if err := checkForeignKeysOnDelete(cur, table, rec); err != nil {
+			db.writeMu.Unlock()
+			return nil, err
+		}
+		delFKs := collectParentDeleteFKKeys(cur, table, rec)
+		for _, fk := range delFKs {
+			if db.pendingFKRefs[fk] > 0 {
+				db.writeMu.Unlock()
+				return nil, fmt.Errorf("%w: cannot delete from %q; referenced by concurrent in-flight child write", types.ErrForeignKey, table)
+			}
+		}
+		reservedKeys = append(reservedKeys, k)
+		reservedDeleteFK = append(reservedDeleteFK, delFKs...)
+	}
+
 	sysTopicID := cur.SysTopicID
 	epoch := cur.Epoch
 
-	for _, rec := range res.Rows {
-		nextTbl.Rows.Delete(types.RowRecord{ID: rec.ID})
-		indexDeleteRow(nextTbl, rec)
-		nextTbl.DirtyVer++
-	}
-	db.snapshot.Store(nextSnap)
-	db.opsSinceCkpt += len(res.Rows)
-	db.writeMu.Unlock()
-
 	if opts.Durability == types.DurabilityAsync {
+		nextSnap, nextTbl, _ := cur.CloneWithTable(table)
 		for _, rec := range res.Rows {
-			db.enqueueOutbox(outboxItem{kind: outboxDelete, table: table, rec: rec, oldRef: rec.Ref})
+			nextTbl.DeleteRow(rec)
+			indexDeleteRow(nextTbl, rec)
+			nextTbl.DirtyVer++
+		}
+		db.snapshot.Store(nextSnap)
+		db.recordOpsLocked(len(res.Rows))
+		db.writeMu.Unlock()
+
+		for _, rec := range res.Rows {
+			db.enqueueOutbox(outboxItem{kind: outboxDelete, table: table, rec: rec, oldRef: rec.Ref, estSize: 96})
 			db.publishChange(types.ChangeEvent{
 				Op:        types.OpDelete,
 				Table:     table,
@@ -904,7 +1318,18 @@ func (db *DB) Delete(ctx context.Context, table string, filters []types.FilterCo
 		return res.Rows, nil
 	}
 
-	// Sync delete: write compact WAL tombstones + delete row messages on Telegram.
+	// Sync delete Phase 1: reserve pendingRows + pendingDeleteFK + track inFlightWatermark WITHOUT
+	// removing from visible db.snapshot yet so failed Telegram WAL writes leave state 100% intact!
+	for _, k := range reservedKeys {
+		db.pendingRows[k] = struct{}{}
+	}
+	for _, fk := range reservedDeleteFK {
+		db.pendingDeleteFK[fk]++
+	}
+	inf := db.beginInFlightLocked()
+	db.writeMu.Unlock()
+
+	// Phase 2 (NO lock): write compact WAL tombstones first!
 	walEntries := make([]types.WALEntry, 0, len(res.Rows))
 	msgIDs := make([]int64, 0, len(res.Rows))
 	for _, rec := range res.Rows {
@@ -920,8 +1345,42 @@ func (db *DB) Delete(ctx context.Context, table string, filters []types.FilterCo
 		}
 	}
 	if err := db.writeWALBatch(ctx, sysTopicID, epoch, walEntries); err != nil {
-		return res.Rows, err
+		db.writeMu.Lock()
+		for _, k := range reservedKeys {
+			delete(db.pendingRows, k)
+		}
+		for _, fk := range reservedDeleteFK {
+			db.releaseDeleteFKLocked(fk)
+		}
+		db.endInFlightLocked(inf)
+		db.writeMu.Unlock()
+		return nil, err
 	}
+
+	// Phase 3 (microsecond lock): commit deletions to db.snapshot & release reservations.
+	db.writeMu.Lock()
+	cur = db.snapshot.Load()
+	commitSnap, commitTbl, exists := cur.CloneWithTable(table)
+	if exists {
+		for _, rec := range res.Rows {
+			if live, ok := commitTbl.GetRow(rec.ID); ok {
+				commitTbl.DeleteRow(live)
+				indexDeleteRow(commitTbl, live)
+				commitTbl.DirtyVer++
+			}
+		}
+		db.snapshot.Store(commitSnap)
+	}
+	for _, k := range reservedKeys {
+		delete(db.pendingRows, k)
+	}
+	for _, fk := range reservedDeleteFK {
+		db.releaseDeleteFKLocked(fk)
+	}
+	db.endInFlightLocked(inf)
+	db.recordOpsLocked(len(res.Rows))
+	db.writeMu.Unlock()
+
 	if len(msgIDs) > 0 {
 		if err := db.transport.DeleteMessages(ctx, msgIDs); err != nil {
 			db.enqueueDeletes(msgIDs...)
@@ -941,29 +1400,105 @@ func (db *DB) Delete(ctx context.Context, table string, filters []types.FilterCo
 	return res.Rows, nil
 }
 
-// --- Background Workers: Async Outbox, WAL Batcher, Delete GC, Checkpointer, Pin Watcher ---
+// --- Background Workers: Bounded Batched Async Outbox, WAL Batcher, Delete GC, Checkpointer, Pin Watcher ---
+
+func (db *DB) tableHasPendingLocked(table string) bool {
+	for k := range db.pendingRows {
+		if k.table == table {
+			return true
+		}
+	}
+	return false
+}
+
+func (db *DB) releaseFKRefLocked(fk fkRefKey) {
+	if db.pendingFKRefs[fk] <= 1 {
+		delete(db.pendingFKRefs, fk)
+	} else {
+		db.pendingFKRefs[fk]--
+	}
+}
+
+func (db *DB) releaseDeleteFKLocked(fk fkRefKey) {
+	if db.pendingDeleteFK[fk] <= 1 {
+		delete(db.pendingDeleteFK, fk)
+	} else {
+		db.pendingDeleteFK[fk]--
+	}
+}
+
+func (db *DB) checkOutboxCapacity(incoming int) error {
+	db.outboxMu.Lock()
+	defer db.outboxMu.Unlock()
+	totalItems := len(db.outboxOrder) + db.outboxInFlightItems
+	totalBytes := db.outboxBytes + db.outboxInFlightBytes
+	if totalItems+incoming > db.cfg.MaxOutboxItems || totalBytes >= db.cfg.MaxOutboxBytes {
+		return fmt.Errorf("%w: async outbox backpressure (%d items, %d bytes)", types.ErrRateLimited, totalItems, totalBytes)
+	}
+	return nil
+}
 
 func (db *DB) enqueueOutbox(item outboxItem) {
+	db.insertOutboxItem(item, true)
+}
+
+// insertOutboxItem inserts into the coalescing outbox; wake=false is used when
+// requeueing failed batches so runOutboxFlusher backs off until AsyncFlushInterval.
+func (db *DB) insertOutboxItem(item outboxItem, wake bool) {
+	if item.estSize <= 0 {
+		item.estSize = 256
+	}
 	key := outboxKey{table: item.table, id: item.rec.ID}
 	db.outboxMu.Lock()
 	if existing, ok := db.outboxMap[key]; ok {
-		// Preserve the physical Telegram RowRef from the earlier un-flushed item if needed.
 		if item.oldRef.MsgID == 0 && existing.oldRef.MsgID > 0 {
 			item.oldRef = existing.oldRef
 		}
 		if item.rec.Ref.MsgID == 0 && existing.rec.Ref.MsgID > 0 {
 			item.rec.Ref = existing.rec.Ref
 		}
+		db.outboxBytes = max(0, db.outboxBytes-existing.estSize) + item.estSize
 		db.outboxMap[key] = &item
 	} else {
 		db.outboxMap[key] = &item
 		db.outboxOrder = append(db.outboxOrder, key)
+		db.outboxBytes += item.estSize
 	}
 	db.outboxMu.Unlock()
 
-	select {
-	case db.outboxWake <- struct{}{}:
-	default:
+	if wake {
+		select {
+		case db.outboxWake <- struct{}{}:
+		default:
+		}
+	}
+}
+
+// requeueFailedOutboxLocked atomically releases in-flight accounting and re-queues failed
+// items WITHOUT clobbering any newer mutation that arrived while the batch was in flight.
+func (db *DB) requeueFailedOutboxLocked(items []outboxItem, batchBytes int) {
+	db.outboxInFlightItems = max(0, db.outboxInFlightItems-len(items))
+	db.outboxInFlightBytes = max(0, db.outboxInFlightBytes-batchBytes)
+	for _, it := range items {
+		if it.estSize <= 0 {
+			it.estSize = 256
+		}
+		key := outboxKey{table: it.table, id: it.rec.ID}
+		if existing, ok := db.outboxMap[key]; ok {
+			// A newer mutation arrived for this row while the failed batch was in flight;
+			// keep the newer mutation and only preserve any historical MsgID reference.
+			if existing.oldRef.MsgID == 0 && it.oldRef.MsgID > 0 {
+				existing.oldRef = it.oldRef
+			}
+			if existing.rec.Ref.MsgID == 0 && it.rec.Ref.MsgID > 0 {
+				existing.rec.Ref = it.rec.Ref
+			}
+			continue
+		}
+		cp := it
+		db.outboxMap[key] = &cp
+		db.outboxOrder = append(db.outboxOrder, key)
+		db.outboxBytes += cp.estSize
 	}
 }
 
@@ -985,127 +1520,134 @@ func (db *DB) runOutboxFlusher(ctx context.Context) {
 	}
 }
 
+// flushOutboxOnce flushes queued async upserts & deletes in BATCHED `#_sys` `wal_v1`
+// messages (up to 40 ops per single Telegram API call = 40x+ throughput without bumping DirtyVer!).
 func (db *DB) flushOutboxOnce(ctx context.Context) {
+	if db.fenced.Load() {
+		return
+	}
 	db.outboxMu.Lock()
 	if len(db.outboxOrder) == 0 {
 		db.outboxMu.Unlock()
 		return
 	}
-	items := make([]outboxItem, 0, len(db.outboxOrder))
-	for _, k := range db.outboxOrder {
-		if it, ok := db.outboxMap[k]; ok {
-			items = append(items, *it)
-		}
+	const maxBatch = 40
+	maxBatchBytes := db.transport.MaxBlobBytes() / 2
+	if maxBatchBytes > 2*1024*1024 {
+		maxBatchBytes = 2 * 1024 * 1024
 	}
-	db.outboxMap = make(map[outboxKey]*outboxItem)
-	db.outboxOrder = db.outboxOrder[:0]
+	if maxBatchBytes < 64*1024 {
+		maxBatchBytes = 64 * 1024
+	}
+
+	items := make([]outboxItem, 0, min(len(db.outboxOrder), maxBatch))
+	taken := 0
+	batchBytes := 0
+	for _, k := range db.outboxOrder {
+		if len(items) >= maxBatch {
+			break
+		}
+		it, ok := db.outboxMap[k]
+		if !ok {
+			taken++
+			continue
+		}
+		if len(items) > 0 && batchBytes+it.estSize > maxBatchBytes {
+			break
+		}
+		items = append(items, *it)
+		batchBytes += it.estSize
+		db.outboxBytes = max(0, db.outboxBytes-it.estSize)
+		delete(db.outboxMap, k)
+		taken++
+	}
+	db.outboxOrder = db.outboxOrder[taken:]
+	if len(db.outboxOrder) == 0 {
+		db.outboxOrder = nil
+		db.outboxBytes = 0
+	}
+	db.outboxInFlightItems += len(items)
+	db.outboxInFlightBytes += batchBytes
+	morePending := len(db.outboxOrder) > 0
 	db.outboxMu.Unlock()
 
-	for _, it := range items {
-		if err := db.flushSingleOutboxItem(ctx, it); err != nil {
-			db.logger.Warn("async outbox flush failed, requeueing", "table", it.table, "id", it.rec.ID, "err", err)
-			db.enqueueOutbox(it)
+	inFlightReleased := false
+	releaseInFlight := func() {
+		if !inFlightReleased {
+			inFlightReleased = true
+			db.outboxMu.Lock()
+			db.outboxInFlightItems = max(0, db.outboxInFlightItems-len(items))
+			db.outboxInFlightBytes = max(0, db.outboxInFlightBytes-batchBytes)
+			db.outboxMu.Unlock()
 		}
 	}
-}
+	defer releaseInFlight()
 
-func (db *DB) flushSingleOutboxItem(ctx context.Context, it outboxItem) error {
-	if it.kind == outboxDelete {
-		db.enqueueWAL(types.WALEntry{
-			Op:    "del",
-			Table: it.table,
-			ID:    it.rec.ID,
-			Ver:   it.rec.Ver + 1,
-			MsgID: it.oldRef.MsgID,
-		})
-		if it.oldRef.MsgID > 0 {
-			db.enqueueDeletes(it.oldRef.MsgID)
-		}
-		return nil
-	}
-
-	// Re-read current record Ref in case an earlier flush populated MsgID.
 	snap := db.snapshot.Load()
-	tbl, ok := snap.Tables[it.table]
-	if !ok {
-		return nil
-	}
-	curRec, exists := tbl.Rows.Get(types.RowRecord{ID: it.rec.ID})
-	if !exists {
-		return nil // deleted since enqueued
-	}
-	if curRec.Ver > it.rec.Ver {
-		it.rec = curRec
-	}
+	entries := make([]types.WALEntry, 0, len(items))
+	var obsoleteMsgIDs []int64
 
-	dataJSON, err := schema.EncodeRowData(it.rec.Cols)
-	if err != nil {
-		return err
-	}
-	env := types.Envelope{
-		Table:     it.table,
-		ID:        it.rec.ID,
-		Ver:       it.rec.Ver,
-		SchemaVer: it.rec.SchemaVer,
-		BotID:     curRec.Ref.BotID,
-		CreatedAt: it.rec.CreatedAt,
-		UpdatedAt: it.rec.UpdatedAt,
-		Data:      dataJSON,
-	}
-	payload, err := json.Marshal(env)
-	if err != nil {
-		return err
-	}
-	capJSON, _ := json.Marshal(types.DocCaption{
-		Table:     it.table,
-		ID:        it.rec.ID,
-		Ver:       it.rec.Ver,
-		SchemaVer: it.rec.SchemaVer,
-		IsDoc:     true,
-	})
+	for _, it := range items {
+		if it.kind == outboxDelete {
+			entries = append(entries, types.WALEntry{
+				Op:    "del",
+				Table: it.table,
+				ID:    it.rec.ID,
+				Ver:   it.rec.Ver + 1,
+				MsgID: it.oldRef.MsgID,
+			})
+			if it.oldRef.MsgID > 0 {
+				obsoleteMsgIDs = append(obsoleteMsgIDs, it.oldRef.MsgID)
+			}
+			continue
+		}
 
-	var newRef types.RowRef
-	var rehomed bool
-	if curRec.Ref.MsgID == 0 {
-		newRef, err = db.transport.PutRow(ctx, tbl.TopicID, payload, string(capJSON))
-		rehomed = true
-	} else {
-		newRef, rehomed, err = db.transport.UpdateRow(ctx, curRec.Ref, payload, string(capJSON))
-	}
-	if err != nil {
-		return err
-	}
-	db.recordCommittedMsgID(newRef.MsgID)
-
-	if rehomed && curRec.Ref.MsgID > 0 && curRec.Ref.MsgID != newRef.MsgID {
-		db.enqueueDeletes(curRec.Ref.MsgID)
-	} else if !rehomed {
-		db.enqueueWAL(types.WALEntry{
-			Op:      "upd",
+		tbl, ok := snap.Tables[it.table]
+		if !ok {
+			continue
+		}
+		curRec, exists := tbl.GetRow(it.rec.ID)
+		if !exists {
+			continue // deleted since enqueued
+		}
+		if curRec.Ver > it.rec.Ver {
+			it.rec = curRec
+		}
+		env, err := db.buildRowEnvelope(it.table, it.rec)
+		if err != nil {
+			continue
+		}
+		entries = append(entries, types.WALEntry{
+			Op:      "put",
 			Table:   it.table,
 			ID:      it.rec.ID,
 			Ver:     it.rec.Ver,
-			MsgID:   newRef.MsgID,
-			BotID:   newRef.BotID,
-			TopicID: newRef.TopicID,
-			IsDoc:   newRef.IsDoc,
-			FileID:  newRef.FileID,
+			MsgID:   curRec.Ref.MsgID,
+			TopicID: tbl.TopicID,
+			Row:     &env,
 		})
 	}
 
-	// Attach physical RowRef to in-memory record.
-	db.writeMu.Lock()
-	live := db.snapshot.Load()
-	if nextSnap, nextTbl, ok := live.CloneWithTable(it.table); ok {
-		if latest, found := nextTbl.Rows.Get(types.RowRecord{ID: it.rec.ID}); found {
-			latest.Ref = newRef
-			nextTbl.Rows.Set(latest)
-			nextTbl.DirtyVer++
-			db.snapshot.Store(nextSnap)
+	if len(entries) > 0 {
+		if err := db.writeWALBatch(ctx, snap.SysTopicID, snap.Epoch, entries); err != nil {
+			db.logger.Warn("batched async WAL flush failed, requeueing for next interval", "count", len(items), "err", err)
+			db.outboxMu.Lock()
+			inFlightReleased = true
+			db.requeueFailedOutboxLocked(items, batchBytes)
+			db.outboxMu.Unlock()
+			return
 		}
 	}
-	db.writeMu.Unlock()
-	return nil
+	releaseInFlight()
+	if len(obsoleteMsgIDs) > 0 {
+		db.enqueueDeletes(obsoleteMsgIDs...)
+	}
+	if morePending {
+		select {
+		case db.outboxWake <- struct{}{}:
+		default:
+		}
+	}
 }
 
 func (db *DB) enqueueWAL(entry types.WALEntry) {
@@ -1115,6 +1657,9 @@ func (db *DB) enqueueWAL(entry types.WALEntry) {
 }
 
 func (db *DB) flushWALOnce(ctx context.Context) {
+	if db.fenced.Load() {
+		return
+	}
 	db.walMu.Lock()
 	if len(db.walQueue) == 0 {
 		db.walMu.Unlock()
@@ -1137,12 +1682,7 @@ func (db *DB) writeWALBatch(ctx context.Context, sysTopicID int64, epoch uint64,
 	if len(entries) == 0 {
 		return nil
 	}
-	wb := types.WALBatch{
-		Magic:   walMagic,
-		Epoch:   epoch,
-		Entries: entries,
-	}
-	b, err := json.Marshal(wb)
+	b, err := db.encodeWALBatch(walMagic, epoch, "", entries)
 	if err != nil {
 		return err
 	}
@@ -1158,8 +1698,11 @@ func (db *DB) writeWALBatch(ctx context.Context, sysTopicID int64, epoch uint64,
 }
 
 func (db *DB) enqueueDeletes(ids ...int64) {
+	const maxDelQueue = 10000
 	db.delMu.Lock()
-	db.delQueue = append(db.delQueue, ids...)
+	if len(db.delQueue) < maxDelQueue {
+		db.delQueue = append(db.delQueue, ids...)
+	}
 	db.delMu.Unlock()
 }
 
@@ -1183,7 +1726,6 @@ func (db *DB) flushDeletesOnce(ctx context.Context) {
 		db.delMu.Unlock()
 		return
 	}
-	// Deduplicate and take up to 100 IDs (Bot API 7.0 deleteMessages limit).
 	seen := make(map[int64]bool, len(db.delQueue))
 	var batch []int64
 	var rest []int64
@@ -1203,7 +1745,8 @@ func (db *DB) flushDeletesOnce(ctx context.Context) {
 
 	if len(batch) > 0 {
 		if err := db.transport.DeleteMessages(ctx, batch); err != nil {
-			db.logger.Warn("batch deleteMessages failed", "count", len(batch), "err", err)
+			db.logger.Warn("batch deleteMessages failed, requeueing", "count", len(batch), "err", err)
+			db.enqueueDeletes(batch...)
 		}
 	}
 }
@@ -1212,19 +1755,34 @@ func (db *DB) runCheckpointer(ctx context.Context) {
 	defer db.wg.Done()
 	ticker := time.NewTicker(db.cfg.CheckpointInterval)
 	defer ticker.Stop()
+
+	tryCkpt := func(respectCooldown bool) {
+		if db.fenced.Load() {
+			return
+		}
+		db.writeMu.Lock()
+		ops := db.opsSinceCkpt
+		last := db.lastCheckpointAt
+		db.writeMu.Unlock()
+		if ops == 0 {
+			return
+		}
+		if respectCooldown && !last.IsZero() && time.Since(last) < db.cfg.CheckpointCooldown {
+			return
+		}
+		if err := db.CheckpointNow(ctx); err != nil {
+			db.logger.Warn("background checkpoint failed", "err", err)
+		}
+	}
+
 	for {
 		select {
 		case <-ctx.Done():
 			return
+		case <-db.ckptWake:
+			tryCkpt(true)
 		case <-ticker.C:
-			db.writeMu.Lock()
-			ops := db.opsSinceCkpt
-			db.writeMu.Unlock()
-			if ops > 0 {
-				if err := db.CheckpointNow(ctx); err != nil {
-					db.logger.Warn("periodic checkpoint failed", "err", err)
-				}
-			}
+			tryCkpt(false)
 		}
 	}
 }
@@ -1244,21 +1802,42 @@ func (db *DB) runExternalWatcher(ctx context.Context) {
 			if !ok {
 				return
 			}
-			if ev.Type == transport.EventPinChanged {
-				db.writeMu.Lock()
-				curPin := db.lastManifestRef.MsgID
-				manifestBytes := db.lastManifestBytes
-				sysTopic := db.snapshot.Load().SysTopicID
-				db.writeMu.Unlock()
+			if ev.Type != transport.EventPinChanged || db.fenced.Load() {
+				continue
+			}
 
-				if ev.MsgID > curPin && !strings.Contains(ev.Text, manifestMagic) && len(manifestBytes) > 0 {
-					db.logger.Warn("detected external pin clobber, re-pinning #_sys checkpoint manifest",
-						"clobber_msg_id", ev.MsgID, "expected_msg_id", curPin)
-					if ref, err := db.transport.PinManifest(ctx, sysTopic, manifestBytes); err == nil {
-						db.writeMu.Lock()
-						db.lastManifestRef = ref
-						db.writeMu.Unlock()
+			// Check BOTH Text and Caption (manifests >4KB are pinned as .json documents with caption="tgdb_ckpt_v1"!).
+			isTGDBManifest := strings.Contains(ev.Text, manifestMagic) || strings.Contains(ev.Caption, manifestMagic)
+			if isTGDBManifest {
+				// If another TGDB instance pinned a higher Epoch, self-fence immediately!
+				localEpoch := db.snapshot.Load().Epoch
+				if strings.Contains(ev.Text, manifestMagic) {
+					var m types.CheckpointManifest
+					if err := json.Unmarshal([]byte(ev.Text), &m); err == nil && m.Magic == manifestMagic {
+						if m.Epoch > localEpoch {
+							db.triggerFence(m.Epoch, localEpoch)
+						}
 					}
+				} else {
+					// Large (>4KB) document manifest: load pinned manifest to verify remote Epoch.
+					_ = db.verifyRemoteEpoch(ctx, localEpoch, 0)
+				}
+				continue
+			}
+
+			db.writeMu.Lock()
+			curPin := db.lastManifestRef.MsgID
+			manifestBytes := db.lastManifestBytes
+			sysTopic := db.snapshot.Load().SysTopicID
+			db.writeMu.Unlock()
+
+			if ev.MsgID > curPin && len(manifestBytes) > 0 {
+				db.logger.Warn("detected external pin clobber, re-pinning #_sys checkpoint manifest",
+					"clobber_msg_id", ev.MsgID, "expected_msg_id", curPin)
+				if ref, err := db.transport.PinManifest(ctx, sysTopic, manifestBytes); err == nil {
+					db.writeMu.Lock()
+					db.lastManifestRef = ref
+					db.writeMu.Unlock()
 				}
 			}
 		}
@@ -1297,7 +1876,6 @@ func (db *DB) publishChange(ev types.ChangeEvent) {
 			select {
 			case sub.ch <- ev:
 			default:
-				// Slow consumer drop policy: never stall database writes!
 			}
 		}
 	}
@@ -1314,7 +1892,8 @@ func (db *DB) Stats() types.EngineStats {
 	db.writeMu.Unlock()
 
 	db.outboxMu.Lock()
-	pendingOut := len(db.outboxOrder)
+	pendingOut := len(db.outboxOrder) + db.outboxInFlightItems
+	pendingOutBytes := db.outboxBytes + db.outboxInFlightBytes
 	db.outboxMu.Unlock()
 
 	db.delMu.Lock()
@@ -1334,16 +1913,20 @@ func (db *DB) Stats() types.EngineStats {
 	}
 
 	return types.EngineStats{
-		Epoch:          snap.Epoch,
-		CheckpointSeq:  ckptSeq,
-		LastCheckpoint: lastCkpt,
-		SafeScanFrom:   safeScan,
-		PendingOutbox:  pendingOut,
-		PendingDeletes: pendingDel,
-		Tables:         tables,
-		Bots:           db.transport.BotStats(),
-		TransportName:  db.transport.Name(),
-		MaxBlobBytes:   db.transport.MaxBlobBytes(),
+		Epoch:             snap.Epoch,
+		CheckpointSeq:     ckptSeq,
+		LastCheckpoint:    lastCkpt,
+		SafeScanFrom:      safeScan,
+		PendingOutbox:     pendingOut,
+		PendingOutboxByte: pendingOutBytes,
+		PendingDeletes:    pendingDel,
+		Fenced:            db.fenced.Load(),
+		EncryptionEnabled: db.keyRing.Enabled(),
+		PrimaryKeyID:      db.keyRing.PrimaryKeyID(),
+		Tables:            tables,
+		Bots:              db.transport.BotStats(),
+		TransportName:     db.transport.Name(),
+		MaxBlobBytes:      db.transport.MaxBlobBytes(),
 	}
 }
 

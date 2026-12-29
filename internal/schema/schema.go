@@ -187,7 +187,7 @@ func parseIntValue(raw any) (types.Value, error) {
 		}
 		return types.IntValue(i), nil
 	case float64:
-		if math.Trunc(x) != x || math.IsNaN(x) || math.IsInf(x, 0) {
+		if math.Trunc(x) != x || math.IsNaN(x) || math.IsInf(x, 0) || x < float64(math.MinInt64) || x >= 9223372036854775808.0 {
 			return types.NullValue(), fmt.Errorf("%w: expected integer, got %v", types.ErrValidation, x)
 		}
 		return types.IntValue(int64(x)), nil
@@ -210,7 +210,11 @@ func parseFloatValue(raw any) (types.Value, error) {
 		}
 		return types.FloatValue(x), nil
 	case float32:
-		return types.FloatValue(float64(x)), nil
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return types.NullValue(), fmt.Errorf("%w: non-finite float", types.ErrValidation)
+		}
+		return types.FloatValue(f), nil
 	case int:
 		return types.FloatValue(float64(x)), nil
 	case int64:

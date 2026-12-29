@@ -3,10 +3,12 @@ package telegram
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"log/slog"
+	"net"
 	"net/http"
 	"sort"
 	"sync"
@@ -18,6 +20,8 @@ import (
 	"tgdb/internal/transport"
 	"tgdb/internal/types"
 )
+
+const maxTrackedMsgOwners = 50000
 
 // Config configures the Telegram Multi-Bot API Transport.
 type Config struct {
@@ -85,17 +89,40 @@ type BotPool struct {
 	maxBlobBytes int
 	logger       *slog.Logger
 
-	bots      []*poolBot
-	botsByID  map[int64]*poolBot
-	msgOwners sync.Map // msgID int64 -> owner botID int64
+	bots     []*poolBot
+	botsByID map[int64]*poolBot
+
+	ownersMu  sync.RWMutex
+	msgOwners map[int64]int64 // bounded msgID -> owner botID map
 	rr        atomic.Uint64
 
-	// Supergroup-wide AIMD adaptive governor.
+	// Supergroup-wide AIMD adaptive write governor.
 	govMu        sync.Mutex
 	groupLimiter *rate.Limiter
 	groupRate    float64
 	maxGroupRate float64
 	recent429s   []time.Time
+}
+
+func newPooledHTTPClients(numBots int, custom *http.Client) (apiHC, streamHC *http.Client) {
+	if custom != nil {
+		return custom, custom
+	}
+	tr := &http.Transport{
+		DialContext: (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext,
+		ForceAttemptHTTP2:     true,
+		MaxIdleConns:          max(32, numBots*8),
+		MaxIdleConnsPerHost:   max(16, numBots*4),
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   10 * time.Second,
+		ExpectContinueTimeout: 1 * time.Second,
+	}
+	apiHC = &http.Client{Transport: tr, Timeout: 30 * time.Second}
+	streamHC = &http.Client{Transport: tr, Timeout: 0} // ctx-governed streaming & long-poll
+	return apiHC, streamHC
 }
 
 // NewBotPool validates all bot tokens via getMe in parallel and initializes the rate-limited BotPool.
@@ -115,9 +142,7 @@ func NewBotPool(ctx context.Context, cfg Config) (*BotPool, error) {
 	if cfg.Logger == nil {
 		cfg.Logger = slog.Default()
 	}
-	if cfg.HTTPClient == nil {
-		cfg.HTTPClient = &http.Client{Timeout: 60 * time.Second}
-	}
+	apiHC, streamHC := newPooledHTTPClients(len(cfg.Tokens), cfg.HTTPClient)
 
 	type initRes struct {
 		idx int
@@ -127,7 +152,7 @@ func NewBotPool(ctx context.Context, cfg Config) (*BotPool, error) {
 	resCh := make(chan initRes, len(cfg.Tokens))
 	for i, tok := range cfg.Tokens {
 		go func(idx int, token string) {
-			cl := newBotClient(token, cfg.BaseURL, cfg.HTTPClient)
+			cl := newBotClient(token, cfg.BaseURL, apiHC, streamHC)
 			u, err := cl.getMe(ctx)
 			if err != nil {
 				resCh <- initRes{idx: idx, err: fmt.Errorf("bot[%d] getMe: %w", idx, err)}
@@ -168,7 +193,11 @@ func NewBotPool(ctx context.Context, cfg Config) (*BotPool, error) {
 		return nil, fmt.Errorf("telegram: no bots initialized: %v", errors.Join(errs...))
 	}
 
+	// Cap aggregate supergroup write rate sensibly (prevent linear scaling past Telegram's shared group ceiling).
 	maxRate := float64(len(healthy)) * (cfg.PerBotPerMin / 60.0)
+	if cfg.PerBotPerMin <= 30 && maxRate > 2.0 {
+		maxRate = 2.0
+	}
 	if maxRate < 0.3 {
 		maxRate = 0.3
 	}
@@ -178,6 +207,7 @@ func NewBotPool(ctx context.Context, cfg Config) (*BotPool, error) {
 		logger:       cfg.Logger,
 		bots:         healthy,
 		botsByID:     botsByID,
+		msgOwners:    make(map[int64]int64, 1024),
 		groupRate:    maxRate,
 		maxGroupRate: maxRate,
 		groupLimiter: rate.NewLimiter(rate.Limit(maxRate), max(5, len(healthy)*2)),
@@ -187,6 +217,37 @@ func NewBotPool(ctx context.Context, cfg Config) (*BotPool, error) {
 
 func (p *BotPool) Name() string      { return "telegram-bot-pool" }
 func (p *BotPool) MaxBlobBytes() int { return p.maxBlobBytes }
+
+func (p *BotPool) recordOwner(msgID, botID int64) {
+	if msgID <= 0 || botID <= 0 {
+		return
+	}
+	p.ownersMu.Lock()
+	if len(p.msgOwners) >= maxTrackedMsgOwners {
+		// Evict oldest ~20% by clearing small IDs to prevent unbounded memory growth.
+		minKeep := msgID - int64(maxTrackedMsgOwners/2)
+		for id := range p.msgOwners {
+			if id < minKeep {
+				delete(p.msgOwners, id)
+			}
+		}
+	}
+	p.msgOwners[msgID] = botID
+	p.ownersMu.Unlock()
+}
+
+func (p *BotPool) lookupOwner(msgID int64) (int64, bool) {
+	p.ownersMu.RLock()
+	bid, ok := p.msgOwners[msgID]
+	p.ownersMu.RUnlock()
+	return bid, ok
+}
+
+func (p *BotPool) forgetOwner(msgID int64) {
+	p.ownersMu.Lock()
+	delete(p.msgOwners, msgID)
+	p.ownersMu.Unlock()
+}
 
 func (p *BotPool) BotStats() []types.BotStats {
 	now := time.Now()
@@ -220,14 +281,14 @@ func (p *BotPool) on429() {
 	}
 	kept = append(kept, now)
 	p.recent429s = kept
-	// Multiplicative decrease when >=2 bots hit 429 inside 10s.
 	if len(kept) >= 2 {
 		p.groupRate = max(0.15, p.groupRate*0.5)
 		p.groupLimiter.SetLimit(rate.Limit(p.groupRate))
 	}
 }
 
-func (p *BotPool) onSuccess() {
+// onWriteSuccess additively recovers groupLimiter strictly on actual group writes (never on reads!).
+func (p *BotPool) onWriteSuccess() {
 	p.govMu.Lock()
 	defer p.govMu.Unlock()
 	if p.groupRate < p.maxGroupRate {
@@ -236,7 +297,6 @@ func (p *BotPool) onSuccess() {
 	}
 }
 
-// pickBot selects the next available non-quarantined bot, waiting if all are temporarily cooling down.
 func (p *BotPool) pickBot(ctx context.Context, exclude map[int64]bool) (*poolBot, error) {
 	n := len(p.bots)
 	for {
@@ -299,13 +359,10 @@ func (p *BotPool) waitLimiters(ctx context.Context, b *poolBot) error {
 	return b.globalLimiter.Wait(ctx)
 }
 
-// waitReadLimiter throttles read-only / probe calls (getChat, getFile, ScanGap probes)
-// against Telegram's global per-bot rate limit instead of the 18/min group-write limiter.
 func (p *BotPool) waitReadLimiter(ctx context.Context, b *poolBot) error {
 	return b.globalLimiter.Wait(ctx)
 }
 
-// withFailover executes fn on a healthy bot, failing over immediately to another bot on 429.
 func (p *BotPool) withFailover(ctx context.Context, fn func(b *poolBot) error) error {
 	excluded := make(map[int64]bool)
 	maxAttempts := max(3, len(p.bots)+1)
@@ -323,7 +380,7 @@ func (p *BotPool) withFailover(ctx context.Context, fn func(b *poolBot) error) e
 		err = fn(b)
 		_, is429 := b.recordResult(err)
 		if err == nil {
-			p.onSuccess()
+			p.onWriteSuccess()
 			return nil
 		}
 		lastErr = err
@@ -393,14 +450,12 @@ func (p *BotPool) PutRow(ctx context.Context, topicID int64, payload []byte, cap
 		if msg.Document != nil {
 			ref.FileID = msg.Document.FileID
 		}
-		p.msgOwners.Store(msg.MessageID, b.id)
+		p.recordOwner(msg.MessageID, b.id)
 		return nil
 	})
 	return ref, err
 }
 
-// UpdateRow attempts an in-place edit via the owning BotID when healthy and storage class
-// (text vs doc) is unchanged; otherwise transparently performs Copy-on-Write re-homing.
 func (p *BotPool) UpdateRow(ctx context.Context, ref types.RowRef, payload []byte, caption string) (types.RowRef, bool, error) {
 	if len(payload) > p.maxBlobBytes {
 		return types.RowRef{}, false, types.ErrPayloadTooLarge
@@ -408,7 +463,6 @@ func (p *BotPool) UpdateRow(ctx context.Context, ref types.RowRef, payload []byt
 	text := string(payload)
 	wantDoc := transport.UTF16Len(text) > transport.MaxTextUTF16Units
 
-	// Fast path: owner bot healthy + same storage class (text<->text or doc<->doc).
 	if owner, ok := p.botsByID[ref.BotID]; ok && owner.isAvailable(time.Now()) && ref.IsDoc == wantDoc {
 		if err := p.waitLimiters(ctx, owner); err == nil {
 			var msg tgMessage
@@ -419,12 +473,12 @@ func (p *BotPool) UpdateRow(ctx context.Context, ref types.RowRef, payload []byt
 			}
 			if isNotModifiedErr(err) {
 				owner.recordResult(nil)
-				p.onSuccess()
+				p.onWriteSuccess()
 				return ref, false, nil
 			}
 			_, is429 := owner.recordResult(err)
 			if err == nil {
-				p.onSuccess()
+				p.onWriteSuccess()
 				nextRef := ref
 				if msg.Document != nil && msg.Document.FileID != "" {
 					nextRef.FileID = msg.Document.FileID
@@ -439,7 +493,6 @@ func (p *BotPool) UpdateRow(ctx context.Context, ref types.RowRef, payload []byt
 		}
 	}
 
-	// Copy-on-Write re-home via any healthy bot.
 	newRef, err := p.PutRow(ctx, ref.TopicID, payload, caption)
 	if err != nil {
 		return types.RowRef{}, false, err
@@ -454,8 +507,8 @@ func (p *BotPool) DeleteRow(ctx context.Context, ref types.RowRef) error {
 				err = owner.client.deleteMessage(ctx, p.chatID, ref.MsgID)
 				if err == nil || isMessageNotFoundErr(err) {
 					owner.recordResult(nil)
-					p.onSuccess()
-					p.msgOwners.Delete(ref.MsgID)
+					p.onWriteSuccess()
+					p.forgetOwner(ref.MsgID)
 					return nil
 				}
 				_, is429 := owner.recordResult(err)
@@ -468,9 +521,6 @@ func (p *BotPool) DeleteRow(ctx context.Context, ref types.RowRef) error {
 	return p.DeleteMessages(ctx, []int64{ref.MsgID})
 }
 
-// DeleteMessages deletes message IDs in chunks of up to 100 using Bot API 7.0 deleteMessages.
-// Because Telegram isolates bot-to-bot visibility in supergroups, IDs are grouped by their
-// owning BotID (and unknown historical IDs are fanned out safely across healthy bots).
 func (p *BotPool) DeleteMessages(ctx context.Context, msgIDs []int64) error {
 	if len(msgIDs) == 0 {
 		return nil
@@ -482,8 +532,7 @@ func (p *BotPool) DeleteMessages(ctx context.Context, msgIDs []int64) error {
 		if id <= 0 {
 			continue
 		}
-		if v, ok := p.msgOwners.Load(id); ok {
-			bid := v.(int64)
+		if bid, ok := p.lookupOwner(id); ok {
 			byOwner[bid] = append(byOwner[bid], id)
 		} else {
 			unknown = append(unknown, id)
@@ -514,7 +563,7 @@ func (p *BotPool) DeleteMessages(ctx context.Context, msgIDs []int64) error {
 			if err != nil {
 				return err
 			}
-			p.onSuccess()
+			p.onWriteSuccess()
 		}
 		return nil
 	}
@@ -523,7 +572,7 @@ func (p *BotPool) DeleteMessages(ctx context.Context, msgIDs []int64) error {
 		if b, ok := p.botsByID[bid]; ok && b.isAvailable(time.Now()) {
 			if err := deleteForBot(b, ids); err == nil {
 				for _, id := range ids {
-					p.msgOwners.Delete(id)
+					p.forgetOwner(id)
 				}
 			}
 		} else {
@@ -542,8 +591,6 @@ func (p *BotPool) DeleteMessages(ctx context.Context, msgIDs []int64) error {
 	return nil
 }
 
-// FetchPayload retrieves a row's raw bytes. Routes to the owning BotID first (since Telegram
-// bots cannot see each other's messages in supergroups), then falls back across healthy bots.
 func (p *BotPool) FetchPayload(ctx context.Context, ref types.RowRef) ([]byte, error) {
 	if ref.IsDoc && ref.FileID != "" {
 		rc, err := p.DownloadBlob(ctx, ref)
@@ -570,7 +617,7 @@ func (p *BotPool) FetchPayload(ctx context.Context, ref types.RowRef) ([]byte, e
 			return nil, err
 		}
 		b.recordResult(nil)
-		p.onSuccess()
+		p.onWriteSuccess()
 		defer func() { _ = b.client.deleteMessage(context.Background(), p.chatID, fwd.MessageID) }()
 		if fwd.Document != nil {
 			f, err := b.client.getFile(ctx, fwd.Document.FileID)
@@ -587,7 +634,6 @@ func (p *BotPool) FetchPayload(ctx context.Context, ref types.RowRef) ([]byte, e
 		return []byte(fwd.Text), nil
 	}
 
-	// Owner bot fast path.
 	if ref.BotID != 0 {
 		if owner, ok := p.botsByID[ref.BotID]; ok && owner.isAvailable(time.Now()) {
 			if data, err := tryBot(owner); err == nil {
@@ -596,7 +642,6 @@ func (p *BotPool) FetchPayload(ctx context.Context, ref types.RowRef) ([]byte, e
 		}
 	}
 
-	// Fallback across remaining healthy bots.
 	var lastErr error = types.ErrNotFound
 	for _, b := range p.bots {
 		if b.id == ref.BotID || !b.isAvailable(time.Now()) {
@@ -637,16 +682,14 @@ func (p *BotPool) UploadBlob(ctx context.Context, topicID int64, name string, r 
 		if msg.Document != nil {
 			ref.FileID = msg.Document.FileID
 		}
-		p.msgOwners.Store(msg.MessageID, b.id)
+		p.recordOwner(msg.MessageID, b.id)
 		return nil
 	})
 	return ref, err
 }
 
-// DownloadBlob fetches a document stream using the owning bot fast-path, falling back to
-// cross-bot forwardMessage rescue to obtain a valid bot-scoped file_id if the owner bot died.
 func (p *BotPool) DownloadBlob(ctx context.Context, ref types.RowRef) (io.ReadCloser, error) {
-	// Fast path: owner bot + known FileID.
+	// Fast path: owner bot + known FileID (read-only limiter!).
 	if ref.FileID != "" {
 		if owner, ok := p.botsByID[ref.BotID]; ok && owner.isAvailable(time.Now()) {
 			if err := p.waitReadLimiter(ctx, owner); err == nil {
@@ -655,7 +698,6 @@ func (p *BotPool) DownloadBlob(ctx context.Context, ref types.RowRef) (io.ReadCl
 					rc, err := owner.client.downloadFile(ctx, f.FilePath)
 					owner.recordResult(err)
 					if err == nil {
-						p.onSuccess()
 						return rc, nil
 					}
 				} else {
@@ -665,7 +707,7 @@ func (p *BotPool) DownloadBlob(ctx context.Context, ref types.RowRef) (io.ReadCl
 		}
 	}
 
-	// Cross-bot rescue: forward MsgID with any healthy bot -> get its own file_id -> download -> delete forward.
+	// Fallback rescue via healthy bot.
 	var body []byte
 	err := p.withFailover(ctx, func(b *poolBot) error {
 		fwd, err := b.client.forwardMessage(ctx, p.chatID, p.chatID, ref.MsgID, ref.TopicID)
@@ -699,8 +741,6 @@ func (p *BotPool) DownloadBlob(ctx context.Context, ref types.RowRef) (io.ReadCl
 
 // --- Checkpointing & Crash Recovery ---
 
-// PinManifest sends and pins the Root Manifest using the SAME bot (preferring leader bots[0])
-// because Telegram supergroups isolate bot-to-bot message visibility for pinChatMessage.
 func (p *BotPool) PinManifest(ctx context.Context, sysTopicID int64, manifest []byte) (types.RowRef, error) {
 	if len(manifest) > p.maxBlobBytes {
 		return types.RowRef{}, types.ErrPayloadTooLarge
@@ -708,7 +748,6 @@ func (p *BotPool) PinManifest(ctx context.Context, sysTopicID int64, manifest []
 	text := string(manifest)
 	isDoc := transport.UTF16Len(text) > transport.MaxTextUTF16Units
 
-	// Prefer leader bot (bots[0]) first, then fall back to any healthy bot in pool.
 	order := make([]*poolBot, 0, len(p.bots))
 	for _, b := range p.bots {
 		if b.isAvailable(time.Now()) {
@@ -743,8 +782,8 @@ func (p *BotPool) PinManifest(ctx context.Context, sysTopicID int64, manifest []
 			lastErr = err
 			continue
 		}
-		p.onSuccess()
-		p.msgOwners.Store(msg.MessageID, b.id)
+		p.onWriteSuccess()
+		p.recordOwner(msg.MessageID, b.id)
 
 		if err := p.waitLimiters(ctx, b); err != nil {
 			return types.RowRef{}, err
@@ -758,7 +797,7 @@ func (p *BotPool) PinManifest(ctx context.Context, sysTopicID int64, manifest []
 			lastErr = err
 			continue
 		}
-		p.onSuccess()
+		p.onWriteSuccess()
 
 		ref := types.RowRef{
 			TopicID: sysTopicID,
@@ -774,8 +813,47 @@ func (p *BotPool) PinManifest(ctx context.Context, sysTopicID int64, manifest []
 	return types.RowRef{}, lastErr
 }
 
-// LoadManifest queries getChat across ALL healthy bots in parallel and returns the pinned
-// message with the highest MessageID (required because each bot only sees its own or human pins).
+type manifestRank struct {
+	isTGDB bool
+	epoch  uint64
+	seq    uint64
+	msgID  int64
+}
+
+func rankManifest(data []byte, msgID int64) manifestRank {
+	r := manifestRank{msgID: msgID}
+	var hdr struct {
+		Magic string `json:"_tgdb"`
+		Epoch uint64 `json:"epoch"`
+		Seq   uint64 `json:"seq"`
+	}
+	if err := json.Unmarshal(data, &hdr); err == nil && hdr.Magic == "tgdb_ckpt_v1" {
+		r.isTGDB = true
+		r.epoch = hdr.Epoch
+		r.seq = hdr.Seq
+	}
+	return r
+}
+
+func isHigherRank(a, b manifestRank) bool {
+	if b.msgID == 0 {
+		return a.msgID > 0
+	}
+	// If either is a non-TGDB pin with a strictly newer MsgID (human pin clobber!), surface it
+	// so the fail-closed pin-clobber guard catches it!
+	if a.isTGDB && b.isTGDB {
+		if a.epoch != b.epoch {
+			return a.epoch > b.epoch
+		}
+		if a.seq != b.seq {
+			return a.seq > b.seq
+		}
+	}
+	return a.msgID > b.msgID
+}
+
+// LoadManifest queries getChat across ALL healthy bots in parallel and returns the
+// manifest with highest (Epoch, Seq, MsgID) (surfacing newer non-TGDB pins for clobber protection).
 func (p *BotPool) LoadManifest(ctx context.Context) ([]byte, types.RowRef, error) {
 	type res struct {
 		data []byte
@@ -805,7 +883,6 @@ func (p *BotPool) LoadManifest(ctx context.Context) ([]byte, types.RowRef, error
 				chRes <- res{err: err}
 				return
 			}
-			p.onSuccess()
 			if ch.PinnedMessage == nil {
 				chRes <- res{}
 				return
@@ -846,8 +923,56 @@ func (p *BotPool) LoadManifest(ctx context.Context) ([]byte, types.RowRef, error
 		}(b)
 	}
 
+	// Never treat "all bots temporarily unavailable/revoked" as ErrNotFound (which would
+	// trigger a fresh bootstrap!). Wait for a bot or fail closed with an error.
+	if launched == 0 {
+		b, err := p.pickBot(ctx, nil)
+		if err != nil {
+			return nil, types.RowRef{}, err
+		}
+		ch, err := b.client.getChat(ctx, p.chatID)
+		_, is429 := b.recordResult(err)
+		if err != nil {
+			if is429 {
+				p.on429()
+			}
+			return nil, types.RowRef{}, err
+		}
+		if ch.PinnedMessage == nil {
+			return nil, types.RowRef{}, types.ErrNotFound
+		}
+		pm := ch.PinnedMessage
+		ref := types.RowRef{TopicID: pm.MessageThreadID, MsgID: pm.MessageID, BotID: b.id}
+		if pm.From != nil && pm.From.ID != 0 {
+			ref.BotID = pm.From.ID
+		}
+		var data []byte
+		if pm.Document != nil {
+			ref.IsDoc = true
+			ref.FileID = pm.Document.FileID
+			f, err := b.client.getFile(ctx, pm.Document.FileID)
+			if err != nil {
+				return nil, types.RowRef{}, err
+			}
+			rc, err := b.client.downloadFile(ctx, f.FilePath)
+			if err != nil {
+				return nil, types.RowRef{}, err
+			}
+			data, err = io.ReadAll(rc)
+			rc.Close()
+			if err != nil {
+				return nil, types.RowRef{}, err
+			}
+		} else {
+			data = []byte(pm.Text)
+		}
+		p.recordOwner(ref.MsgID, b.id)
+		return data, ref, nil
+	}
+
 	var bestData []byte
 	var bestRef types.RowRef
+	var bestRank manifestRank
 	var bestBot *poolBot
 	var lastErr error
 
@@ -857,7 +982,12 @@ func (p *BotPool) LoadManifest(ctx context.Context) ([]byte, types.RowRef, error
 			lastErr = r.err
 			continue
 		}
-		if r.ref.MsgID > bestRef.MsgID {
+		if r.ref.MsgID == 0 {
+			continue
+		}
+		rk := rankManifest(r.data, r.ref.MsgID)
+		if isHigherRank(rk, bestRank) {
+			bestRank = rk
 			bestRef = r.ref
 			bestData = r.data
 			bestBot = r.bot
@@ -866,7 +996,7 @@ func (p *BotPool) LoadManifest(ctx context.Context) ([]byte, types.RowRef, error
 
 	if bestRef.MsgID > 0 {
 		if bestBot != nil {
-			p.msgOwners.Store(bestRef.MsgID, bestBot.id)
+			p.recordOwner(bestRef.MsgID, bestBot.id)
 		}
 		return bestData, bestRef, nil
 	}
@@ -877,10 +1007,8 @@ func (p *BotPool) LoadManifest(ctx context.Context) ([]byte, types.RowRef, error
 }
 
 // ScanGap discovers head_msg_id via a single probe message and scans (fromMsgID+1..head)
-// across all pool bots (since each bot can only see its own messages), then batch-deletes
-// all forwarded copies via each bot that created them.
+// across all pool bots with retry-on-429 and loud error propagation (never silently drops gap messages!).
 func (p *BotPool) ScanGap(ctx context.Context, sysTopicID int64, fromMsgID int64) ([]transport.RawMessage, int64, error) {
-	// 1. Discover head_msg_id with 1 probe message (deleted by the same bot).
 	var probeID int64
 	var probeBot *poolBot
 	err := p.withFailover(ctx, func(b *poolBot) error {
@@ -890,7 +1018,7 @@ func (p *BotPool) ScanGap(ctx context.Context, sysTopicID int64, fromMsgID int64
 		}
 		probeID = msg.MessageID
 		probeBot = b
-		p.msgOwners.Store(probeID, b.id)
+		p.recordOwner(probeID, b.id)
 		return nil
 	})
 	if err != nil {
@@ -899,7 +1027,7 @@ func (p *BotPool) ScanGap(ctx context.Context, sysTopicID int64, fromMsgID int64
 	defer func() {
 		if probeBot != nil {
 			_ = probeBot.client.deleteMessage(context.Background(), p.chatID, probeID)
-			p.msgOwners.Delete(probeID)
+			p.forgetOwner(probeID)
 		}
 	}()
 
@@ -910,9 +1038,10 @@ func (p *BotPool) ScanGap(ctx context.Context, sysTopicID int64, fromMsgID int64
 
 	var mu sync.Mutex
 	var rawMsgs []transport.RawMessage
+	var scanErr error
 	toDeleteByBot := make(map[int64][]int64)
 
-	sem := make(chan struct{}, min(len(p.bots), 5))
+	sem := make(chan struct{}, min(len(p.bots), 4))
 	var wg sync.WaitGroup
 
 	for id := fromMsgID + 1; id <= head; id++ {
@@ -927,48 +1056,92 @@ func (p *BotPool) ScanGap(ctx context.Context, sysTopicID int64, fromMsgID int64
 			defer wg.Done()
 			defer func() { <-sem }()
 
-			// Try each healthy bot until the owner bot sees targetID.
+			var firstErr error
 			for _, b := range p.bots {
-				if !b.isAvailable(time.Now()) {
-					continue
-				}
-				if err := p.waitReadLimiter(ctx, b); err != nil {
+				var botErr error
+				for attempt := 0; attempt < 5; attempt++ {
+					if !b.isAvailable(time.Now()) {
+						b.mu.Lock()
+						revoked := b.revoked
+						wait := time.Until(b.quarantinedUntil)
+						b.mu.Unlock()
+						if revoked {
+							break
+						}
+						if wait > 0 && wait <= 15*time.Second {
+							t := time.NewTimer(wait)
+							select {
+							case <-ctx.Done():
+								t.Stop()
+								return
+							case <-t.C:
+							}
+						} else if wait > 15*time.Second {
+							botErr = types.ErrRateLimited
+							break
+						}
+					}
+
+					if err := p.waitReadLimiter(ctx, b); err != nil {
+						return
+					}
+					fwd, err := b.client.forwardMessage(ctx, p.chatID, p.chatID, targetID, sysTopicID)
+					if err != nil {
+						if isUnforwardableServiceMsgErr(err) {
+							return // service messages can't be forwarded by ANY bot
+						}
+						if isMessageNotFoundErr(err) {
+							botErr = nil // THIS bot definitely does not own targetID; do NOT clear another bot's error!
+							break
+						}
+						retryAfter, is429 := b.recordResult(err)
+						if is429 {
+							p.on429()
+							botErr = err
+							t := time.NewTimer(retryAfter)
+							select {
+							case <-ctx.Done():
+								t.Stop()
+								return
+							case <-t.C:
+							}
+							continue
+						}
+						botErr = err
+						break
+					}
+
+					b.recordResult(nil)
+					p.onWriteSuccess()
+					p.recordOwner(targetID, b.id)
+					p.recordOwner(fwd.MessageID, b.id)
+
+					rm := transport.RawMessage{
+						MsgID:   targetID,
+						BotID:   b.id,
+						Text:    fwd.Text,
+						Caption: fwd.Caption,
+						IsDoc:   fwd.Document != nil,
+					}
+					if fwd.Document != nil {
+						rm.FileID = fwd.Document.FileID
+					}
+					mu.Lock()
+					rawMsgs = append(rawMsgs, rm)
+					toDeleteByBot[b.id] = append(toDeleteByBot[b.id], fwd.MessageID)
+					mu.Unlock()
 					return
 				}
-				fwd, err := b.client.forwardMessage(ctx, p.chatID, p.chatID, targetID, sysTopicID)
-				if err != nil {
-					if isUnforwardableServiceMsgErr(err) {
-						return // service messages (pin, topic_created) can't be forwarded by ANY bot
-					}
-					if isMessageNotFoundErr(err) {
-						continue // try next bot (owner might be another bot)
-					}
-					_, is429 := b.recordResult(err)
-					if is429 {
-						p.on429()
-					}
-					continue
+				if botErr != nil && firstErr == nil {
+					firstErr = botErr
 				}
-				b.recordResult(nil)
-				p.onSuccess()
-				p.msgOwners.Store(targetID, b.id)
-				p.msgOwners.Store(fwd.MessageID, b.id)
-
-				rm := transport.RawMessage{
-					MsgID:   targetID,
-					BotID:   b.id,
-					Text:    fwd.Text,
-					Caption: fwd.Caption,
-					IsDoc:   fwd.Document != nil,
-				}
-				if fwd.Document != nil {
-					rm.FileID = fwd.Document.FileID
-				}
+			}
+			if firstErr != nil {
 				mu.Lock()
-				rawMsgs = append(rawMsgs, rm)
-				toDeleteByBot[b.id] = append(toDeleteByBot[b.id], fwd.MessageID)
+				if scanErr == nil {
+					scanErr = fmt.Errorf("scan gap msg %d failed: %w", targetID, firstErr)
+				}
 				mu.Unlock()
-				return
 			}
 		}(id)
 	}
@@ -987,34 +1160,100 @@ func (p *BotPool) ScanGap(ctx context.Context, sysTopicID int64, fromMsgID int64
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		return nil, head, ctx.Err()
+	}
+	if scanErr != nil {
+		return nil, head, scanErr
+	}
 	sort.Slice(rawMsgs, func(i, j int) bool { return rawMsgs[i].MsgID < rawMsgs[j].MsgID })
 	return rawMsgs, head, nil
 }
 
-// WatchExternal runs getUpdates exclusively on the designated leader bot (bots[0])
-// to detect external pin clobbers without triggering 409 conflicts.
+// WatchExternal runs getUpdates on a healthy leader bot (failing over if revoked),
+// filters strictly to p.chatID, and forwards both Text and Caption of pinned_message events.
 func (p *BotPool) WatchExternal(ctx context.Context) (<-chan transport.ExternalEvent, error) {
-	leader := p.bots[0]
 	out := make(chan transport.ExternalEvent, 32)
 	go func() {
 		defer close(out)
+		leaderIdx := 0
 		var offset int64
-		// Flush stale pre-boot updates so historical events don't replay as live pin clobbers.
-		if stale, err := leader.client.getUpdates(ctx, -1, 0); err == nil {
-			for _, u := range stale {
-				if u.UpdateID >= offset {
-					offset = u.UpdateID + 1
+		flushed := false
+
+		rotateLeader := func() bool {
+			n := len(p.bots)
+			now := time.Now()
+			for i := 1; i <= n; i++ {
+				cand := (leaderIdx + i) % n
+				if p.bots[cand].isAvailable(now) {
+					leaderIdx = cand
+					offset = 0 // Telegram update_ids are per-bot independent!
+					flushed = false
+					return true
 				}
 			}
+			leaderIdx = (leaderIdx + 1) % n
+			offset = 0
+			flushed = false
+			return false
 		}
+
 		for {
 			if ctx.Err() != nil {
 				return
 			}
+			leader := p.bots[leaderIdx%len(p.bots)]
+			if !leader.isAvailable(time.Now()) {
+				if rotateLeader() {
+					continue
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(1 * time.Second):
+					continue
+				}
+			}
+
+			if !flushed {
+				stale, err := leader.client.getUpdates(ctx, -1, 0)
+				if err != nil {
+					if ctx.Err() != nil {
+						return
+					}
+					var ae *APIError
+					if errors.As(err, &ae) && ae.Code == 401 {
+						leader.recordResult(err)
+						if rotateLeader() {
+							continue
+						}
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(1 * time.Second):
+						continue
+					}
+				}
+				for _, u := range stale {
+					if u.UpdateID >= offset {
+						offset = u.UpdateID + 1
+					}
+				}
+				flushed = true
+			}
+
 			updates, err := leader.client.getUpdates(ctx, offset, 20)
 			if err != nil {
 				if ctx.Err() != nil {
 					return
+				}
+				var ae *APIError
+				if errors.As(err, &ae) && ae.Code == 401 {
+					leader.recordResult(err)
+					if rotateLeader() {
+						continue
+					}
 				}
 				select {
 				case <-ctx.Done():
@@ -1027,17 +1266,28 @@ func (p *BotPool) WatchExternal(ctx context.Context) (<-chan transport.ExternalE
 				if u.UpdateID >= offset {
 					offset = u.UpdateID + 1
 				}
-				if u.Message != nil && u.Message.PinnedMessage != nil {
-					pm := u.Message.PinnedMessage
-					select {
-					case out <- transport.ExternalEvent{
-						Type:    transport.EventPinChanged,
-						MsgID:   pm.MessageID,
-						TopicID: pm.MessageThreadID,
-						Text:    pm.Text,
-					}:
-					default:
-					}
+				if u.Message == nil || u.Message.PinnedMessage == nil {
+					continue
+				}
+				// Strictly ignore events from unrelated chats!
+				if u.Message.Chat != nil && u.Message.Chat.ID != 0 && u.Message.Chat.ID != p.chatID {
+					continue
+				}
+				pm := u.Message.PinnedMessage
+				chatID := p.chatID
+				if u.Message.Chat != nil && u.Message.Chat.ID != 0 {
+					chatID = u.Message.Chat.ID
+				}
+				select {
+				case out <- transport.ExternalEvent{
+					Type:    transport.EventPinChanged,
+					ChatID:  chatID,
+					MsgID:   pm.MessageID,
+					TopicID: pm.MessageThreadID,
+					Text:    pm.Text,
+					Caption: pm.Caption,
+				}:
+				default:
 				}
 			}
 		}

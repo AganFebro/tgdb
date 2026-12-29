@@ -16,6 +16,7 @@ var (
 	ErrEpochMismatch          = errors.New("checkpoint epoch mismatch (split-brain detected)")
 	ErrPayloadTooLarge        = errors.New("payload exceeds maximum size")
 	ErrRateLimited            = errors.New("rate limited")
+	ErrFenced                 = errors.New("instance fenced due to higher epoch")
 )
 
 // FilterOp enumerates supported PostgREST-style filter operators.
@@ -62,6 +63,47 @@ type QueryPlan struct {
 // QueryResult holds the rows and metadata returned by Engine.Query.
 type QueryResult struct {
 	Rows       []RowRecord
-	TotalCount int // populated when QueryPlan.Count is true (or total matching before limit)
+	TotalCount int // populated when QueryPlan.Count is true (or -1 when not computed)
 	IndexUsed  string
+}
+
+// TxOpKind enumerates operations permitted inside an atomic multi-table transaction.
+type TxOpKind string
+
+const (
+	TxOpInsert TxOpKind = "insert"
+	TxOpUpdate TxOpKind = "update"
+	TxOpDelete TxOpKind = "delete"
+)
+
+// TxOp represents a single step inside a multi-table atomic transaction (/rest/v1/tx).
+type TxOp struct {
+	Op              TxOpKind          `json:"op"`
+	Table           string            `json:"table"`
+	Rows            []map[string]any  `json:"rows,omitempty"`    // for insert
+	Filters         []FilterCondition `json:"filters,omitempty"` // for update/delete
+	Patch           map[string]any    `json:"patch,omitempty"`   // for update
+	Inc             map[string]int64  `json:"inc,omitempty"`     // atomic integer delta adjustments for update (e.g. {"balance_cents": -2400})
+	ExpectedVersion *uint64           `json:"expected_version,omitempty"`
+	MinAffected     int               `json:"min_affected,omitempty"` // fail tx with ErrConflict if fewer rows matched
+	MaxAffected     int               `json:"max_affected,omitempty"` // fail tx with ErrConflict if more rows matched (0 = unlimited)
+}
+
+// TxRequest describes an atomic multi-table transaction.
+type TxRequest struct {
+	Ops        []TxOp         `json:"ops"`
+	Durability DurabilityMode `json:"-"`
+}
+
+// TxOpResult holds the affected rows for each step of a committed transaction.
+type TxOpResult struct {
+	Op    TxOpKind    `json:"op"`
+	Table string      `json:"table"`
+	Rows  []RowRecord `json:"rows"`
+}
+
+// TxResult holds the results of all steps in a committed transaction.
+type TxResult struct {
+	TxID    string       `json:"tx_id"`
+	Results []TxOpResult `json:"results"`
 }

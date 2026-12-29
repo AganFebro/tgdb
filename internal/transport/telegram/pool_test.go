@@ -323,3 +323,24 @@ func TestBotPoolFailoverCoWOverflowAndCrossBotRescue(t *testing.T) {
 		t.Fatalf("ScanGap failed: err=%v head=%d len=%d", err, head, len(msgs))
 	}
 }
+
+func TestScrubTokenErrAndManifestEpochRank(t *testing.T) {
+	rawErr := fmt.Errorf(`Post "https://api.telegram.org/bot123456789:FAKE_TOKEN_FOR_SCRUB_TEST_ONLY/sendMessage": dial tcp: i/o timeout`)
+	scrubbed := scrubTokenErr(rawErr)
+	if strings.Contains(scrubbed.Error(), "123456789") || strings.Contains(scrubbed.Error(), "FAKE_TOKEN") {
+		t.Fatalf("token was NOT scrubbed from error: %s", scrubbed.Error())
+	}
+	if !strings.Contains(scrubbed.Error(), "/bot[REDACTED]/sendMessage") {
+		t.Fatalf("unexpected scrubbed format: %s", scrubbed.Error())
+	}
+
+	// Higher Epoch with LOWER MsgID MUST beat lower Epoch with higher MsgID!
+	higherEpoch := rankManifest([]byte(`{"_tgdb":"tgdb_ckpt_v1","epoch":5,"seq":1}`), 100)
+	staleEpoch := rankManifest([]byte(`{"_tgdb":"tgdb_ckpt_v1","epoch":4,"seq":99}`), 999)
+	if !isHigherRank(higherEpoch, staleEpoch) {
+		t.Fatalf("expected epoch 5 (msg 100) to outrank epoch 4 (msg 999)")
+	}
+	if isHigherRank(staleEpoch, higherEpoch) {
+		t.Fatalf("stale epoch 4 must NOT outrank epoch 5")
+	}
+}

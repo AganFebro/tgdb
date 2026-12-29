@@ -1,19 +1,60 @@
 package main
 
 import (
+	"bytes"
 	"embed"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/gif"
+	_ "image/jpeg"
+	_ "image/png"
 	"io"
 	"io/fs"
 	"net/http"
 	"net/url"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
+
+const maxMarketJSONBytes = 1 << 20 // 1 MiB cap on JSON request bodies
+
+var allowedAvatarTypes = map[string]string{
+	"image/png":  ".png",
+	"image/jpeg": ".jpg",
+	"image/webp": ".webp",
+	"image/gif":  ".gif",
+}
+
+var publicMediaBuckets = map[string]bool{
+	"avatars":  true,
+	"products": true,
+}
+
+// validateRasterImage sniffs magic bytes and verifies the image header can be
+// decoded as a genuine raster image, blocking SVG/HTML and fake-magic polyglots.
+func validateRasterImage(data []byte) (string, string, bool) {
+	ct := http.DetectContentType(data)
+	ext, ok := allowedAvatarTypes[ct]
+	if !ok {
+		return "", "", false
+	}
+	switch ct {
+	case "image/png", "image/jpeg", "image/gif":
+		cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+		if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+			return "", "", false
+		}
+	case "image/webp":
+		// Verify RIFF....WEBP container and minimum chunk header length.
+		if len(data) < 16 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+			return "", "", false
+		}
+	}
+	return ct, ext, true
+}
 
 //go:embed web/*
 var webFS embed.FS
@@ -90,6 +131,25 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
+func decodeMarketJSON(r *http.Request, dst any) (int, error) {
+	if r.Body == nil {
+		return http.StatusBadRequest, fmt.Errorf("empty request body")
+	}
+	data, err := io.ReadAll(io.LimitReader(r.Body, maxMarketJSONBytes+1))
+	if err != nil {
+		return http.StatusBadRequest, fmt.Errorf("failed to read body")
+	}
+	if len(data) > maxMarketJSONBytes {
+		return http.StatusRequestEntityTooLarge, fmt.Errorf("request body exceeds 1 MiB limit")
+	}
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	if err := dec.Decode(dst); err != nil {
+		return http.StatusBadRequest, fmt.Errorf("invalid JSON")
+	}
+	return http.StatusOK, nil
+}
+
 func sanitizeUser(row map[string]any) map[string]any {
 	out := make(map[string]any, len(row))
 	for k, v := range row {
@@ -159,8 +219,8 @@ func (s *MarketServer) handleRegister(w http.ResponseWriter, r *http.Request) {
 		Password string `json:"password"`
 		Name     string `json:"name"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON")
+	if status, err := decodeMarketJSON(r, &body); err != nil {
+		writeErr(w, status, err.Error())
 		return
 	}
 	body.Email = strings.ToLower(strings.TrimSpace(body.Email))
@@ -214,8 +274,8 @@ func (s *MarketServer) handleLogin(w http.ResponseWriter, r *http.Request) {
 		Email    string `json:"email"`
 		Password string `json:"password"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON")
+	if status, err := decodeMarketJSON(r, &body); err != nil {
+		writeErr(w, status, err.Error())
 		return
 	}
 	email := strings.ToLower(strings.TrimSpace(body.Email))
@@ -263,8 +323,8 @@ func (s *MarketServer) handleUpdateProfile(w http.ResponseWriter, r *http.Reques
 		Name *string `json:"name"`
 		Bio  *string `json:"bio"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON")
+	if status, err := decodeMarketJSON(r, &body); err != nil {
+		writeErr(w, status, err.Error())
 		return
 	}
 	patch := map[string]any{}
@@ -302,7 +362,7 @@ func (s *MarketServer) handleUploadAvatar(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusBadRequest, "invalid multipart upload")
 		return
 	}
-	file, hdr, err := r.FormFile("avatar")
+	file, _, err := r.FormFile("avatar")
 	if err != nil {
 		writeErr(w, http.StatusBadRequest, "missing avatar file")
 		return
@@ -318,17 +378,11 @@ func (s *MarketServer) handleUploadAvatar(w http.ResponseWriter, r *http.Request
 		writeErr(w, http.StatusRequestEntityTooLarge, "avatar must be between 1 byte and 5 MB")
 		return
 	}
-	ct := hdr.Header.Get("Content-Type")
-	if ct == "" || ct == "application/octet-stream" {
-		ct = http.DetectContentType(data)
-	}
-	if !strings.HasPrefix(ct, "image/") {
-		writeErr(w, http.StatusBadRequest, "avatar must be an image file")
+	// Strictly sniff content type from magic bytes and validate image header (no SVG/HTML/polyglots).
+	ct, ext, ok := validateRasterImage(data)
+	if !ok {
+		writeErr(w, http.StatusBadRequest, "avatar must be a valid PNG, JPEG, WebP, or GIF image")
 		return
-	}
-	ext := strings.ToLower(filepath.Ext(hdr.Filename))
-	if ext == "" {
-		ext = ".png"
 	}
 	uid := toInt64(user["id"])
 	objPath := fmt.Sprintf("u%d_%d%s", uid, time.Now().UnixNano(), ext)
@@ -358,8 +412,8 @@ func (s *MarketServer) handleDeposit(w http.ResponseWriter, r *http.Request) {
 		AmountCents int64  `json:"amount_cents"`
 		Note        string `json:"note"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON")
+	if status, err := decodeMarketJSON(r, &body); err != nil {
+		writeErr(w, status, err.Error())
 		return
 	}
 	if body.AmountCents <= 0 || body.AmountCents > 10_000_000 {
@@ -379,28 +433,50 @@ func (s *MarketServer) handleDeposit(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusNotFound, "user not found")
 		return
 	}
-	newBalance := toInt64(rows[0]["balance_cents"]) + body.AmountCents
-	updated, err := s.db.Update(r.Context(), "users", url.Values{"id": {"eq." + uidStr}}, map[string]any{
-		"balance_cents": newBalance,
-	})
-	if err != nil || len(updated) == 0 {
-		writeErr(w, http.StatusInternalServerError, "failed to credit balance")
-		return
-	}
-	txRow, err := s.db.Insert(r.Context(), "transactions", map[string]any{
-		"user_id":             claims.UserID,
-		"type":                "deposit",
-		"amount_cents":        body.AmountCents,
-		"balance_after_cents": newBalance,
-		"note":                strings.TrimSpace(body.Note),
+	curBalance := toInt64(rows[0]["balance_cents"])
+	newBalance := curBalance + body.AmountCents
+
+	txRes, err := s.db.Tx(r.Context(), []map[string]any{
+		{
+			"op":    "update",
+			"table": "users",
+			"filters": []map[string]any{
+				{"column": "id", "op": "eq", "value": claims.UserID},
+				{"column": "balance_cents", "op": "eq", "value": curBalance},
+			},
+			"inc":          map[string]int64{"balance_cents": body.AmountCents},
+			"min_affected": 1,
+			"max_affected": 1,
+		},
+		{
+			"op":    "insert",
+			"table": "transactions",
+			"rows": []map[string]any{
+				{
+					"user_id":             claims.UserID,
+					"type":                "deposit",
+					"amount_cents":        body.AmountCents,
+					"balance_after_cents": newBalance,
+					"note":                strings.TrimSpace(body.Note),
+				},
+			},
+		},
 	})
 	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "balance credited but ledger insert failed: "+err.Error())
+		if te, ok := err.(*TGDBError); ok && te.Status == http.StatusConflict {
+			writeErr(w, http.StatusConflict, "wallet balance changed concurrently; please retry")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "failed to credit balance: "+err.Error())
+		return
+	}
+	if len(txRes.Results) < 2 || len(txRes.Results[0].Rows) == 0 || len(txRes.Results[1].Rows) == 0 {
+		writeErr(w, http.StatusInternalServerError, "unexpected empty transaction result")
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"user":        sanitizeUser(updated[0]),
-		"transaction": txRow,
+		"user":        sanitizeUser(txRes.Results[0].Rows[0]),
+		"transaction": txRes.Results[1].Rows[0],
 	})
 }
 
@@ -474,8 +550,8 @@ func (s *MarketServer) handleCreateOrder(w http.ResponseWriter, r *http.Request)
 		ProductID int64 `json:"product_id"`
 		Quantity  int64 `json:"quantity"`
 	}
-	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON")
+	if status, err := decodeMarketJSON(r, &body); err != nil {
+		writeErr(w, status, err.Error())
 		return
 	}
 	if body.ProductID <= 0 || body.Quantity <= 0 || body.Quantity > 100 {
@@ -514,7 +590,15 @@ func (s *MarketServer) handleCreateOrder(w http.ResponseWriter, r *http.Request)
 	}
 
 	unitPrice := toInt64(prod["price_cents"])
+	if unitPrice <= 0 {
+		writeErr(w, http.StatusBadRequest, "product has invalid price")
+		return
+	}
 	total := unitPrice * body.Quantity
+	if total/body.Quantity != unitPrice || total <= 0 {
+		writeErr(w, http.StatusBadRequest, "order total overflow")
+		return
+	}
 	balance := toInt64(buyer["balance_cents"])
 	if balance < total {
 		writeJSON(w, http.StatusPaymentRequired, map[string]any{
@@ -525,72 +609,116 @@ func (s *MarketServer) handleCreateOrder(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Deduct buyer balance + decrement product stock + create order + record ledger entry.
+	// Execute buyer debit, stock decrement, order insert, buyer ledger, and optional seller credit
+	// in ONE single atomic multi-table TGDB transaction (/rest/v1/tx).
 	newBalance := balance - total
-	updatedUser, err := s.db.Update(r.Context(), "users", url.Values{"id": {"eq." + uidStr}}, map[string]any{
-		"balance_cents": newBalance,
-	})
-	if err != nil || len(updatedUser) == 0 {
-		writeErr(w, http.StatusInternalServerError, "failed to deduct balance")
-		return
+	ops := []map[string]any{
+		{
+			"op":    "update",
+			"table": "users",
+			"filters": []map[string]any{
+				{"column": "id", "op": "eq", "value": claims.UserID},
+				{"column": "balance_cents", "op": "gte", "value": total},
+			},
+			"inc":          map[string]int64{"balance_cents": -total},
+			"min_affected": 1,
+			"max_affected": 1,
+		},
+		{
+			"op":    "update",
+			"table": "products",
+			"filters": []map[string]any{
+				{"column": "id", "op": "eq", "value": body.ProductID},
+				{"column": "active", "op": "eq", "value": true},
+				{"column": "stock", "op": "gte", "value": body.Quantity},
+			},
+			"inc":          map[string]int64{"stock": -body.Quantity},
+			"min_affected": 1,
+			"max_affected": 1,
+		},
+		{
+			"op":    "insert",
+			"table": "orders",
+			"rows": []map[string]any{
+				{
+					"buyer_id":         claims.UserID,
+					"buyer_email":      toString(buyer["email"]),
+					"product_id":       body.ProductID,
+					"product_title":    toString(prod["title"]),
+					"quantity":         body.Quantity,
+					"unit_price_cents": unitPrice,
+					"total_cents":      total,
+					"status":           "paid",
+				},
+			},
+		},
+		{
+			"op":    "insert",
+			"table": "transactions",
+			"rows": []map[string]any{
+				{
+					"user_id":             claims.UserID,
+					"type":                "purchase",
+					"amount_cents":        -total,
+					"balance_after_cents": newBalance,
+					"note":                fmt.Sprintf("Bought %dx %s", body.Quantity, toString(prod["title"])),
+				},
+			},
+		},
 	}
 
-	updatedProd, err := s.db.Update(r.Context(), "products", url.Values{"id": {"eq." + pidStr}}, map[string]any{
-		"stock": stock - body.Quantity,
-	})
-	if err != nil || len(updatedProd) == 0 {
-		// Roll back buyer balance on failure.
-		_, _ = s.db.Update(r.Context(), "users", url.Values{"id": {"eq." + uidStr}}, map[string]any{"balance_cents": balance})
-		writeErr(w, http.StatusInternalServerError, "failed to update product stock")
-		return
-	}
-
-	orderRow, err := s.db.Insert(r.Context(), "orders", map[string]any{
-		"buyer_id":         claims.UserID,
-		"buyer_email":      toString(buyer["email"]),
-		"product_id":       body.ProductID,
-		"product_title":    toString(prod["title"]),
-		"quantity":         body.Quantity,
-		"unit_price_cents": unitPrice,
-		"total_cents":      total,
-		"status":           "paid",
-	})
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, "order record failed: "+err.Error())
-		return
-	}
-
-	_, _ = s.db.Insert(r.Context(), "transactions", map[string]any{
-		"user_id":             claims.UserID,
-		"type":                "purchase",
-		"amount_cents":        -total,
-		"balance_after_cents": newBalance,
-		"note":                fmt.Sprintf("Bought %dx %s", body.Quantity, toString(prod["title"])),
-	})
-
-	// Credit seller if seller != buyer.
+	// Credit seller atomically inside the same transaction if seller != buyer.
 	sellerID := toInt64(prod["seller_id"])
 	if sellerID > 0 && sellerID != claims.UserID {
 		sellerStr := strconv.FormatInt(sellerID, 10)
 		if sRows, err := s.db.Select(r.Context(), "users", url.Values{"id": {"eq." + sellerStr}}); err == nil && len(sRows) > 0 {
 			sNewBal := toInt64(sRows[0]["balance_cents"]) + total
-			_, _ = s.db.Update(r.Context(), "users", url.Values{"id": {"eq." + sellerStr}}, map[string]any{
-				"balance_cents": sNewBal,
-			})
-			_, _ = s.db.Insert(r.Context(), "transactions", map[string]any{
-				"user_id":             sellerID,
-				"type":                "sale",
-				"amount_cents":        total,
-				"balance_after_cents": sNewBal,
-				"note":                fmt.Sprintf("Sold %dx %s to %s", body.Quantity, toString(prod["title"]), toString(buyer["email"])),
-			})
+			ops = append(ops,
+				map[string]any{
+					"op":    "update",
+					"table": "users",
+					"filters": []map[string]any{
+						{"column": "id", "op": "eq", "value": sellerID},
+					},
+					"inc":          map[string]int64{"balance_cents": total},
+					"min_affected": 1,
+					"max_affected": 1,
+				},
+				map[string]any{
+					"op":    "insert",
+					"table": "transactions",
+					"rows": []map[string]any{
+						{
+							"user_id":             sellerID,
+							"type":                "sale",
+							"amount_cents":        total,
+							"balance_after_cents": sNewBal,
+							"note":                fmt.Sprintf("Sold %dx %s to %s", body.Quantity, toString(prod["title"]), toString(buyer["email"])),
+						},
+					},
+				},
+			)
 		}
 	}
 
+	txRes, err := s.db.Tx(r.Context(), ops)
+	if err != nil {
+		if te, ok := err.(*TGDBError); ok && te.Status == http.StatusConflict {
+			writeErr(w, http.StatusConflict, "checkout conflict: balance or stock changed, please retry")
+			return
+		}
+		writeErr(w, http.StatusInternalServerError, "checkout transaction failed: "+err.Error())
+		return
+	}
+	if len(txRes.Results) < 3 || len(txRes.Results[0].Rows) == 0 || len(txRes.Results[1].Rows) == 0 || len(txRes.Results[2].Rows) == 0 {
+		writeErr(w, http.StatusInternalServerError, "unexpected empty transaction result")
+		return
+	}
+
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"order":   orderRow,
-		"user":    sanitizeUser(updatedUser[0]),
-		"product": updatedProd[0],
+		"order":   txRes.Results[2].Rows[0],
+		"user":    sanitizeUser(txRes.Results[0].Rows[0]),
+		"product": txRes.Results[1].Rows[0],
 	})
 }
 
@@ -647,27 +775,34 @@ func (s *MarketServer) handleAdminCreateProduct(w http.ResponseWriter, r *http.R
 		title = strings.TrimSpace(r.FormValue("title"))
 		desc = strings.TrimSpace(r.FormValue("description"))
 		cat = strings.TrimSpace(r.FormValue("category"))
-		priceCents, _ = strconv.ParseInt(strings.TrimSpace(r.FormValue("price_cents")), 10, 64)
-		stock, _ = strconv.ParseInt(strings.TrimSpace(r.FormValue("stock")), 10, 64)
+		priceStr := strings.TrimSpace(r.FormValue("price_cents"))
+		parsedPrice, pErr := strconv.ParseInt(priceStr, 10, 64)
+		if pErr != nil {
+			writeErr(w, http.StatusBadRequest, "invalid price_cents")
+			return
+		}
+		priceCents = parsedPrice
+		stockStr := strings.TrimSpace(r.FormValue("stock"))
+		if stockStr != "" {
+			parsedStock, sErr := strconv.ParseInt(stockStr, 10, 64)
+			if sErr != nil {
+				writeErr(w, http.StatusBadRequest, "invalid stock")
+				return
+			}
+			stock = parsedStock
+		}
 
-		if file, hdr, err := r.FormFile("image"); err == nil {
+		if file, _, err := r.FormFile("image"); err == nil {
 			defer file.Close()
 			data, err := io.ReadAll(io.LimitReader(file, (6<<20)+1))
-			if err != nil || len(data) > 6<<20 {
-				writeErr(w, http.StatusRequestEntityTooLarge, "image must be <= 6 MB")
+			if err != nil || len(data) == 0 || len(data) > 6<<20 {
+				writeErr(w, http.StatusRequestEntityTooLarge, "image must be between 1 byte and 6 MB")
 				return
 			}
-			imgCT := hdr.Header.Get("Content-Type")
-			if imgCT == "" || imgCT == "application/octet-stream" {
-				imgCT = http.DetectContentType(data)
-			}
-			if !strings.HasPrefix(imgCT, "image/") {
-				writeErr(w, http.StatusBadRequest, "product image must be an image file")
+			imgCT, ext, ok := validateRasterImage(data)
+			if !ok {
+				writeErr(w, http.StatusBadRequest, "product image must be a valid PNG, JPEG, WebP, or GIF image")
 				return
-			}
-			ext := strings.ToLower(filepath.Ext(hdr.Filename))
-			if ext == "" {
-				ext = ".png"
 			}
 			objPath := fmt.Sprintf("p_%d%s", time.Now().UnixNano(), ext)
 			if err := s.db.UploadObject(r.Context(), "products", objPath, imgCT, data); err != nil {
@@ -685,8 +820,8 @@ func (s *MarketServer) handleAdminCreateProduct(w http.ResponseWriter, r *http.R
 			Stock       int64  `json:"stock"`
 			ImageURL    string `json:"image_url"`
 		}
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
-			writeErr(w, http.StatusBadRequest, "invalid JSON")
+		if status, err := decodeMarketJSON(r, &body); err != nil {
+			writeErr(w, status, err.Error())
 			return
 		}
 		title = strings.TrimSpace(body.Title)
@@ -749,8 +884,8 @@ func (s *MarketServer) handleAdminUpdateProduct(w http.ResponseWriter, r *http.R
 	}
 	id := r.PathValue("id")
 	var patch map[string]any
-	if err := json.NewDecoder(r.Body).Decode(&patch); err != nil {
-		writeErr(w, http.StatusBadRequest, "invalid JSON")
+	if status, err := decodeMarketJSON(r, &patch); err != nil {
+		writeErr(w, status, err.Error())
 		return
 	}
 	allowed := map[string]bool{
@@ -759,7 +894,32 @@ func (s *MarketServer) handleAdminUpdateProduct(w http.ResponseWriter, r *http.R
 	}
 	clean := map[string]any{}
 	for k, v := range patch {
-		if allowed[k] {
+		if !allowed[k] {
+			continue
+		}
+		switch k {
+		case "title":
+			s, ok := v.(string)
+			if !ok || strings.TrimSpace(s) == "" {
+				writeErr(w, http.StatusBadRequest, "title must be a non-empty string")
+				return
+			}
+			clean[k] = strings.TrimSpace(s)
+		case "price_cents":
+			n, ok := strictInt64(v)
+			if !ok || n <= 0 {
+				writeErr(w, http.StatusBadRequest, "price_cents must be a positive integer")
+				return
+			}
+			clean[k] = n
+		case "stock":
+			n, ok := strictInt64(v)
+			if !ok || n < 0 {
+				writeErr(w, http.StatusBadRequest, "stock must be a non-negative integer")
+				return
+			}
+			clean[k] = n
+		default:
 			clean[k] = v
 		}
 	}
@@ -828,9 +988,38 @@ func (s *MarketServer) handleAdminOverview(w http.ResponseWriter, r *http.Reques
 
 // --- Media Proxy ---
 
+// strictInt64 extracts an exact integer from decoded JSON (rejecting floats/strings/bools).
+func strictInt64(v any) (int64, bool) {
+	switch x := v.(type) {
+	case json.Number:
+		n, err := strconv.ParseInt(x.String(), 10, 64)
+		return n, err == nil
+	case int64:
+		return x, true
+	case int:
+		return int64(x), true
+	default:
+		return 0, false
+	}
+}
+
 func (s *MarketServer) handleMediaProxy(w http.ResponseWriter, r *http.Request) {
 	bucket := r.PathValue("bucket")
 	objPath := r.PathValue("path")
+	if !publicMediaBuckets[bucket] {
+		http.NotFound(w, r)
+		return
+	}
+	if objPath == "" || strings.ContainsRune(objPath, '\\') || strings.ContainsRune(objPath, 0) {
+		http.Error(w, "invalid path", http.StatusBadRequest)
+		return
+	}
+	for _, seg := range strings.Split(objPath, "/") {
+		if seg == ".." {
+			http.Error(w, "invalid path", http.StatusBadRequest)
+			return
+		}
+	}
 	ct, rc, err := s.db.DownloadObject(r.Context(), bucket, objPath)
 	if err != nil {
 		http.NotFound(w, r)
@@ -840,6 +1029,9 @@ func (s *MarketServer) handleMediaProxy(w http.ResponseWriter, r *http.Request) 
 	if ct != "" {
 		w.Header().Set("Content-Type", ct)
 	}
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Cache-Control", "public, max-age=3600")
 	_, _ = io.Copy(w, rc)
 }

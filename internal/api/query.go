@@ -2,6 +2,7 @@ package api
 
 import (
 	"fmt"
+	"math"
 	"net/http"
 	"net/url"
 	"sort"
@@ -10,6 +11,12 @@ import (
 
 	"tgdb/internal/schema"
 	"tgdb/internal/types"
+)
+
+const (
+	defaultQueryLimit = 100
+	maxQueryLimit     = 1000
+	maxInFilterItems  = 500
 )
 
 var reservedQueryParams = map[string]bool{
@@ -26,6 +33,7 @@ func parseQueryPlan(table string, tblSchema *types.TableSchema, r *http.Request)
 	q := r.URL.Query()
 	plan := types.QueryPlan{
 		Table: table,
+		Limit: defaultQueryLimit,
 	}
 
 	if sel := strings.TrimSpace(q.Get("select")); sel != "" {
@@ -65,8 +73,11 @@ func parseQueryPlan(table string, tblSchema *types.TableSchema, r *http.Request)
 
 	if limStr := strings.TrimSpace(q.Get("limit")); limStr != "" {
 		lim, err := strconv.Atoi(limStr)
-		if err != nil || lim < 0 {
-			return plan, fmt.Errorf("%w: invalid limit %q", types.ErrValidation, limStr)
+		if err != nil || lim <= 0 {
+			return plan, fmt.Errorf("%w: invalid limit %q (must be between 1 and %d)", types.ErrValidation, limStr, maxQueryLimit)
+		}
+		if lim > maxQueryLimit {
+			return plan, fmt.Errorf("%w: limit %d exceeds maximum of %d", types.ErrValidation, lim, maxQueryLimit)
 		}
 		plan.Limit = lim
 	}
@@ -164,7 +175,7 @@ func parseFilterCondition(tblSchema *types.TableSchema, col, rawExpr string) (ty
 			cond.Values = []types.Value{}
 			return cond, nil
 		}
-		items, err := splitInList(inner)
+		items, err := splitInList(inner, maxInFilterItems)
 		if err != nil {
 			return types.FilterCondition{}, fmt.Errorf("%w: invalid 'in' list %q: %v", types.ErrValidation, valStr, err)
 		}
@@ -201,14 +212,22 @@ func coerceFilterScalar(colDef *types.ColumnDef, raw string) (types.Value, error
 	if i, err := strconv.ParseInt(raw, 10, 64); err == nil {
 		return types.IntValue(i), nil
 	}
-	if f, err := strconv.ParseFloat(raw, 64); err == nil {
+	if f, err := strconv.ParseFloat(raw, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
 		return types.FloatValue(f), nil
 	}
 	return types.FromAny(raw)
 }
 
-// splitInList splits a PostgREST in.(...) list supporting optional double-quoted items.
-func splitInList(s string) ([]string, error) {
+func coerceFilterAny(colDef *types.ColumnDef, raw any) (types.Value, error) {
+	if colDef != nil {
+		return schema.CoerceValue(colDef.Type, raw)
+	}
+	return types.FromAny(raw)
+}
+
+// splitInList splits a PostgREST in.(...) list supporting optional double-quoted items
+// and enforces maxItems during scanning to prevent memory DoS.
+func splitInList(s string, maxItems int) ([]string, error) {
 	var out []string
 	var cur strings.Builder
 	inQuotes := false
@@ -238,6 +257,9 @@ func splitInList(s string) ([]string, error) {
 			inQuotes = true
 		case ',':
 			out = append(out, strings.TrimSpace(cur.String()))
+			if maxItems > 0 && len(out) >= maxItems {
+				return nil, fmt.Errorf("'in' filter exceeds maximum of %d items", maxItems)
+			}
 			cur.Reset()
 		default:
 			cur.WriteByte(ch)
@@ -247,6 +269,9 @@ func splitInList(s string) ([]string, error) {
 		return nil, fmt.Errorf("unterminated quote")
 	}
 	out = append(out, strings.TrimSpace(cur.String()))
+	if maxItems > 0 && len(out) > maxItems {
+		return nil, fmt.Errorf("'in' filter exceeds maximum of %d items", maxItems)
+	}
 	return out, nil
 }
 

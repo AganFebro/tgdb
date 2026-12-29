@@ -9,11 +9,45 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"regexp"
 	"strconv"
 	"strings"
 )
 
 const defaultBaseURL = "https://api.telegram.org"
+
+var botTokenURLRe = regexp.MustCompile(`/bot[^/\s"']+`)
+
+type scrubbedError struct {
+	msg    string
+	ctxErr error
+}
+
+func (e *scrubbedError) Error() string { return e.msg }
+func (e *scrubbedError) Unwrap() error { return e.ctxErr }
+
+// scrubTokenErr redacts raw Telegram bot tokens from transport/URL errors so they
+// can never leak into HTTP responses or logs, while preserving context cancellation checks.
+func scrubTokenErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	msg := err.Error()
+	if !strings.Contains(msg, "/bot") {
+		return err
+	}
+	var ctxErr error
+	switch {
+	case errors.Is(err, context.Canceled):
+		ctxErr = context.Canceled
+	case errors.Is(err, context.DeadlineExceeded):
+		ctxErr = context.DeadlineExceeded
+	}
+	return &scrubbedError{
+		msg:    botTokenURLRe.ReplaceAllString(msg, "/bot[REDACTED]"),
+		ctxErr: ctxErr,
+	}
+}
 
 // APIError represents an error returned by the Telegram Bot API.
 type APIError struct {
@@ -79,9 +113,14 @@ type tgDocument struct {
 	FileSize int64  `json:"file_size"`
 }
 
+type tgChatRef struct {
+	ID int64 `json:"id"`
+}
+
 type tgMessage struct {
 	MessageID       int64       `json:"message_id"`
 	MessageThreadID int64       `json:"message_thread_id"`
+	Chat            *tgChatRef  `json:"chat"`
 	From            *tgUser     `json:"from"`
 	Text            string      `json:"text"`
 	Caption         string      `json:"caption"`
@@ -112,23 +151,27 @@ type tgUpdate struct {
 }
 
 type botClient struct {
-	token   string
-	baseURL string
-	http    *http.Client
+	token      string
+	baseURL    string
+	http       *http.Client // short-timeout API client
+	streamHTTP *http.Client // no total-body timeout (for getUpdates & 15MB downloads)
 }
 
-func newBotClient(token, baseURL string, hc *http.Client) *botClient {
+func newBotClient(token, baseURL string, apiHC, streamHC *http.Client) *botClient {
 	if baseURL == "" {
 		baseURL = defaultBaseURL
 	}
 	baseURL = strings.TrimRight(baseURL, "/")
-	if hc == nil {
-		hc = &http.Client{}
+	if apiHC == nil {
+		apiHC = &http.Client{}
 	}
-	return &botClient{token: token, baseURL: baseURL, http: hc}
+	if streamHC == nil {
+		streamHC = apiHC
+	}
+	return &botClient{token: token, baseURL: baseURL, http: apiHC, streamHTTP: streamHC}
 }
 
-func (c *botClient) callJSON(ctx context.Context, method string, params any, out any) error {
+func (c *botClient) callJSON(ctx context.Context, hc *http.Client, method string, params any, out any) error {
 	var body io.Reader
 	if params != nil {
 		b, err := json.Marshal(params)
@@ -140,52 +183,61 @@ func (c *botClient) callJSON(ctx context.Context, method string, params any, out
 	url := fmt.Sprintf("%s/bot%s/%s", c.baseURL, c.token, method)
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, body)
 	if err != nil {
-		return err
+		return scrubTokenErr(err)
 	}
 	req.Header.Set("Content-Type", "application/json")
-	return c.do(req, out)
+	return c.do(hc, req, out)
 }
 
+// callMultipart streams multipart uploads through io.Pipe so 15 MB uploads do not
+// allocate an extra 15 MB copy inside a bytes.Buffer.
 func (c *botClient) callMultipart(ctx context.Context, method string, fields map[string]string, fileField, fileName string, fileData []byte, out any) error {
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	for k, v := range fields {
-		if err := mw.WriteField(k, v); err != nil {
-			return err
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	contentType := mw.FormDataContentType()
+
+	go func() {
+		var wErr error
+		for k, v := range fields {
+			if wErr = mw.WriteField(k, v); wErr != nil {
+				break
+			}
 		}
-	}
-	if fileField != "" {
-		fw, err := mw.CreateFormFile(fileField, fileName)
-		if err != nil {
-			return err
+		if wErr == nil && fileField != "" {
+			var fw io.Writer
+			fw, wErr = mw.CreateFormFile(fileField, fileName)
+			if wErr == nil {
+				_, wErr = fw.Write(fileData)
+			}
 		}
-		if _, err := fw.Write(fileData); err != nil {
-			return err
+		if closeErr := mw.Close(); wErr == nil {
+			wErr = closeErr
 		}
-	}
-	if err := mw.Close(); err != nil {
-		return err
-	}
+		_ = pw.CloseWithError(wErr)
+	}()
 
 	url := fmt.Sprintf("%s/bot%s/%s", c.baseURL, c.token, method)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, &buf)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, pr)
 	if err != nil {
-		return err
+		_ = pr.Close()
+		return scrubTokenErr(err)
 	}
-	req.Header.Set("Content-Type", mw.FormDataContentType())
-	return c.do(req, out)
+	req.Header.Set("Content-Type", contentType)
+	err = c.do(c.streamHTTP, req, out)
+	_ = pr.Close()
+	return err
 }
 
-func (c *botClient) do(req *http.Request, out any) error {
-	resp, err := c.http.Do(req)
+func (c *botClient) do(hc *http.Client, req *http.Request, out any) error {
+	resp, err := hc.Do(req)
 	if err != nil {
-		return err
+		return scrubTokenErr(err)
 	}
 	defer resp.Body.Close()
 
 	raw, err := io.ReadAll(resp.Body)
 	if err != nil {
-		return err
+		return scrubTokenErr(err)
 	}
 	var env tgEnvelope
 	if err := json.Unmarshal(raw, &env); err != nil {
@@ -214,13 +266,13 @@ func (c *botClient) do(req *http.Request, out any) error {
 
 func (c *botClient) getMe(ctx context.Context) (tgUser, error) {
 	var u tgUser
-	err := c.callJSON(ctx, "getMe", nil, &u)
+	err := c.callJSON(ctx, c.http, "getMe", nil, &u)
 	return u, err
 }
 
 func (c *botClient) createForumTopic(ctx context.Context, chatID int64, name string) (tgForumTopic, error) {
 	var topic tgForumTopic
-	err := c.callJSON(ctx, "createForumTopic", map[string]any{
+	err := c.callJSON(ctx, c.http, "createForumTopic", map[string]any{
 		"chat_id": chatID,
 		"name":    name,
 	}, &topic)
@@ -228,7 +280,7 @@ func (c *botClient) createForumTopic(ctx context.Context, chatID int64, name str
 }
 
 func (c *botClient) deleteForumTopic(ctx context.Context, chatID, topicID int64) error {
-	return c.callJSON(ctx, "deleteForumTopic", map[string]any{
+	return c.callJSON(ctx, c.http, "deleteForumTopic", map[string]any{
 		"chat_id":           chatID,
 		"message_thread_id": topicID,
 	}, nil)
@@ -244,7 +296,7 @@ func (c *botClient) sendMessage(ctx context.Context, chatID, topicID int64, text
 		p["message_thread_id"] = topicID
 	}
 	var msg tgMessage
-	err := c.callJSON(ctx, "sendMessage", p, &msg)
+	err := c.callJSON(ctx, c.http, "sendMessage", p, &msg)
 	return msg, err
 }
 
@@ -266,7 +318,7 @@ func (c *botClient) sendDocument(ctx context.Context, chatID, topicID int64, fil
 
 func (c *botClient) editMessageText(ctx context.Context, chatID, msgID int64, text string) (tgMessage, error) {
 	var msg tgMessage
-	err := c.callJSON(ctx, "editMessageText", map[string]any{
+	err := c.callJSON(ctx, c.http, "editMessageText", map[string]any{
 		"chat_id":    chatID,
 		"message_id": msgID,
 		"text":       text,
@@ -294,14 +346,14 @@ func (c *botClient) editMessageMediaDoc(ctx context.Context, chatID, msgID int64
 }
 
 func (c *botClient) deleteMessage(ctx context.Context, chatID, msgID int64) error {
-	return c.callJSON(ctx, "deleteMessage", map[string]any{
+	return c.callJSON(ctx, c.http, "deleteMessage", map[string]any{
 		"chat_id":    chatID,
 		"message_id": msgID,
 	}, nil)
 }
 
 func (c *botClient) deleteMessages(ctx context.Context, chatID int64, msgIDs []int64) error {
-	return c.callJSON(ctx, "deleteMessages", map[string]any{
+	return c.callJSON(ctx, c.http, "deleteMessages", map[string]any{
 		"chat_id":     chatID,
 		"message_ids": msgIDs,
 	}, nil)
@@ -318,12 +370,12 @@ func (c *botClient) forwardMessage(ctx context.Context, chatID, fromChatID, msgI
 		p["message_thread_id"] = topicID
 	}
 	var msg tgMessage
-	err := c.callJSON(ctx, "forwardMessage", p, &msg)
+	err := c.callJSON(ctx, c.http, "forwardMessage", p, &msg)
 	return msg, err
 }
 
 func (c *botClient) pinChatMessage(ctx context.Context, chatID, msgID int64) error {
-	return c.callJSON(ctx, "pinChatMessage", map[string]any{
+	return c.callJSON(ctx, c.http, "pinChatMessage", map[string]any{
 		"chat_id":              chatID,
 		"message_id":           msgID,
 		"disable_notification": true,
@@ -332,13 +384,13 @@ func (c *botClient) pinChatMessage(ctx context.Context, chatID, msgID int64) err
 
 func (c *botClient) getChat(ctx context.Context, chatID int64) (tgChat, error) {
 	var ch tgChat
-	err := c.callJSON(ctx, "getChat", map[string]any{"chat_id": chatID}, &ch)
+	err := c.callJSON(ctx, c.http, "getChat", map[string]any{"chat_id": chatID}, &ch)
 	return ch, err
 }
 
 func (c *botClient) getFile(ctx context.Context, fileID string) (tgFile, error) {
 	var f tgFile
-	err := c.callJSON(ctx, "getFile", map[string]any{"file_id": fileID}, &f)
+	err := c.callJSON(ctx, c.http, "getFile", map[string]any{"file_id": fileID}, &f)
 	return f, err
 }
 
@@ -346,11 +398,11 @@ func (c *botClient) downloadFile(ctx context.Context, filePath string) (io.ReadC
 	url := fmt.Sprintf("%s/file/bot%s/%s", c.baseURL, c.token, strings.TrimLeft(filePath, "/"))
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, scrubTokenErr(err)
 	}
-	resp, err := c.http.Do(req)
+	resp, err := c.streamHTTP.Do(req)
 	if err != nil {
-		return nil, err
+		return nil, scrubTokenErr(err)
 	}
 	if resp.StatusCode != http.StatusOK {
 		resp.Body.Close()
@@ -361,7 +413,7 @@ func (c *botClient) downloadFile(ctx context.Context, filePath string) (io.ReadC
 
 func (c *botClient) getUpdates(ctx context.Context, offset int64, timeoutSec int) ([]tgUpdate, error) {
 	var updates []tgUpdate
-	err := c.callJSON(ctx, "getUpdates", map[string]any{
+	err := c.callJSON(ctx, c.streamHTTP, "getUpdates", map[string]any{
 		"offset":          offset,
 		"timeout":         timeoutSec,
 		"allowed_updates": []string{"message", "edited_message"},

@@ -1,0 +1,7 @@
+go test fuzz v1
+string("0")
+string("0")
+int64(9223372036854775799)
+float64(+Inf)
+bool(true)
+[]byte("\"0\xb8\x9b\xb8\"")

@@ -3,6 +3,9 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -25,6 +28,7 @@ func main() {
 		tgdbURL       = flag.String("tgdb-url", envOr("TGDB_URL", "http://127.0.0.1:8080"), "TGDB server base URL")
 		tgdbKey       = flag.String("tgdb-key", os.Getenv("TGDB_SERVICE_KEY"), "TGDB service_role API key")
 		sessionSecret = flag.String("session-secret", os.Getenv("MARKET_SESSION_SECRET"), "HMAC secret for session cookies")
+		cookieSecure  = flag.Bool("cookie-secure", strings.EqualFold(os.Getenv("MARKET_COOKIE_SECURE"), "true"), "Set Secure flag on session cookies")
 	)
 	flag.Parse()
 
@@ -34,7 +38,10 @@ func main() {
 		os.Exit(1)
 	}
 	if *sessionSecret == "" {
-		*sessionSecret = *tgdbKey
+		logger.Warn("MARKET_SESSION_SECRET not set; deriving dedicated session secret from TGDB_SERVICE_KEY (set MARKET_SESSION_SECRET in production)")
+		mac := hmac.New(sha256.New, []byte(*tgdbKey))
+		mac.Write([]byte("tgdb-marketplace-derived-session-secret-v1"))
+		*sessionSecret = hex.EncodeToString(mac.Sum(nil))
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
@@ -55,7 +62,7 @@ func main() {
 		os.Exit(1)
 	}
 
-	srv := NewMarketServer(client, NewSessionManager(*sessionSecret))
+	srv := NewMarketServer(client, NewSessionManagerWithOptions(*sessionSecret, *cookieSecure))
 	httpSrv := &http.Server{
 		Addr:              *addr,
 		Handler:           srv,

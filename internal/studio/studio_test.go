@@ -60,4 +60,14 @@ func TestStudioHandlerServesEmbeddedAssets(t *testing.T) {
 			}
 		})
 	}
+
+	// Verify production upgrade features in Studio app.js
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/app.js", nil))
+	jsBody := rec.Body.String()
+	for _, needle := range []string{`Prefer: "count=exact"`, "AES-256-GCM", "pending_outbox_bytes", "fenced-badge"} {
+		if !strings.Contains(jsBody, needle) {
+			t.Fatalf("expected studio app.js to contain %q", needle)
+		}
+	}
 }
